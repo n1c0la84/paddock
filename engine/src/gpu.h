@@ -116,6 +116,18 @@ q4e_xchgBB *q4e_gpu_xchgBB(q4e_gpu *g);        /* 2 * Q4E_MAX_LAYERS slots; allo
 q4e_bb_in *q4e_gpu_bb_in(q4e_gpu *g);
 int32_t q4e_gpu_bb_launch(q4e_gpu *g);         /* returns the sequence number */
 
+/* Streamed prefill (gpu_sp.cuh): blocks of up to 4096 prompt tokens, layer by layer, the routed experts on the
+ * GPU (those not in the VRAM cache copied from RAM in chunks). sp_begin allocates for blocks of up to want tokens
+ * and returns the block size it could (0: not available now); fill sp_tokens / sp_ple (pinned host, [n] and
+ * [n][2048]), map the KV for the positions, then sp_run (synchronous; n at most the block size); sp_end gives the
+ * VRAM back. */
+int q4e_gpu_sp_ok(q4e_gpu *g);
+uint32_t q4e_gpu_sp_begin(q4e_gpu *g, uint32_t want);
+int32_t *q4e_gpu_sp_tokens(q4e_gpu *g);
+float *q4e_gpu_sp_ple(q4e_gpu *g);
+void q4e_gpu_sp_run(q4e_gpu *g, uint32_t n, int32_t pos0);
+void q4e_gpu_sp_end(q4e_gpu *g);
+
 /* Uploads routed experts to VRAM in the given priority order (entries il * n_expert + e) until
  * free VRAM - reserve_bytes is used; returns the number cached. Call before the first graph launch. */
 uint32_t q4e_gpu_expert_cache(q4e_gpu *g, const uint32_t *order, uint32_t n, uint64_t reserve_bytes);   /* prints matvec bandwidth per trunk matrix kind */
@@ -176,6 +188,27 @@ void q4e_gpu_save_trunk_out(q4e_gpu *g);        /* saved state = the last step's
 int32_t q4e_gpu_verify_launch(q4e_gpu *g);      /* returns the batch sequence number */
 q4e_tok_out *q4e_gpu_verify_out(q4e_gpu *g);    /* 2 entries */
 void q4e_gpu_spec_restore(q4e_gpu *g);
+
+/* ---- parallel sequences ----
+ * Up to Q4E_PAR_MAX extra sequence slots (1..n), each with its own recurrent states, attention and indexer caches,
+ * PLE history and presence flags; slot 0 is the engine's own sequence (the one prefill, step and the state files
+ * work on). q4e_gpu_par_launch decodes one token for each slot of a set in one graph: the trunk matrices are read
+ * once for the rows (any set of slots, one graph per set, captured on first use), and the CPU serves the routed experts of all rows of a half at once
+ * (q4e_xchgB, as the batched prompt). States move between slots with q4e_gpu_par_swap (device copies). */
+#define Q4E_PAR_MAX 4
+typedef struct { volatile int32_t seq; int32_t pad[15]; } q4e_par_done;
+int q4e_gpu_par_init(q4e_gpu *g, uint32_t n);                  /* 0 on success */
+uint32_t q4e_gpu_par_n(const q4e_gpu *g);
+uint64_t q4e_gpu_vram_free(q4e_gpu *g);                    /* free device memory now */
+void q4e_gpu_par_swap(q4e_gpu *g, uint32_t i, uint32_t j, uint32_t pos_i, uint32_t pos_j);
+void q4e_gpu_par_kv_ensure(q4e_gpu *g, uint32_t k, uint32_t npos);
+void q4e_gpu_par_reset(q4e_gpu *g, uint32_t k);
+void q4e_gpu_par_presence(q4e_gpu *g, uint32_t k, float presence, const int32_t *ids, int n);
+q4e_tok_in *q4e_gpu_par_in(q4e_gpu *g, uint32_t k);          /* k >= 1 */
+q4e_tok_out *q4e_gpu_par_out(q4e_gpu *g, uint32_t k);
+void q4e_gpu_par_halves(const q4e_gpu *g, uint32_t n, uint32_t *na, uint32_t *nb);
+int32_t q4e_gpu_par_launch(q4e_gpu *g, uint32_t mask);         /* bit k - 1: slot k; returns the batch sequence number */
+q4e_par_done *q4e_gpu_par_done(q4e_gpu *g);
 
 #ifdef __cplusplus
 }

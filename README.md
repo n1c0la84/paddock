@@ -44,9 +44,13 @@ the full notes (in Italian, with every measurement and every dead end) are in
   the model.
 - An OpenAI-compatible API on localhost (`/v1/chat/completions`, with tool
   calls), so tools like opencode can use it. There's a ready config in
-  `engine/opencode.example.json`.
+  `engine/opencode.example.json`. An Anthropic-compatible one too
+  (`/v1/messages`, with tool use, thinking and streaming).
 - Chats share one engine: each conversation's state is saved to disk and
   restored when you come back to it, instead of being read again.
+- Up to three conversations write at the same time, each with its own cache in
+  VRAM, stepped together in one GPU graph: on the RTX 4060 Laptop, 52 tok/s in
+  all for two instead of 37 for one (`--parallel`, off with `--mtp`).
 
 ## Running it
 

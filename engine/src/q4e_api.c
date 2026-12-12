@@ -53,3 +53,21 @@ API void q4e_api_stats(void *e, double *out) {
 API void q4e_api_step_logits(void *e, int32_t token, float *logits) { q4e_engine_step((q4e_engine *)e, token, NULL, logits, NULL); }
 /* Feeds tokens without logits (all of them; no sampled token). */
 API void q4e_api_feed_all(void *e, const int32_t *tokens, int n) { if (n > 0) q4e_engine_feed((q4e_engine *)e, tokens, (uint32_t)n); }
+/* Parallel sequences (engine.h): slots 1..n decoded together; slot 0 is the one the calls above work on. */
+API int q4e_api_par_init(void *e, uint32_t n) { return q4e_engine_par_init((q4e_engine *)e, n); }
+API uint32_t q4e_api_par_pos(void *e, uint32_t k) { return q4e_engine_par_pos((q4e_engine *)e, k); }
+API void q4e_api_par_swap(void *e, uint32_t i, uint32_t j) { q4e_engine_par_swap((q4e_engine *)e, i, j); }
+API void q4e_api_par_reset(void *e, uint32_t k) { q4e_engine_par_reset((q4e_engine *)e, k); }
+API void q4e_api_par_presence(void *e, uint32_t k, float presence, const int32_t *ids, int n) {
+    q4e_engine_par_presence((q4e_engine *)e, k, presence, ids, n);
+}
+/* tokens[r] goes to slots[r] (increasing, >= 1); temperature/top_p/top_k/seed are per row; out[r] gets the sampled tokens. */
+API int q4e_api_par_step(void *e, uint32_t n, const uint32_t *slots, const int32_t *tokens, const float *temperature, const float *top_p,
+                         const uint32_t *top_k, const uint32_t *seed, int32_t *out) {
+    q4e_sampling s[8];
+    if (n > 8) return -1;
+    for (uint32_t r = 0; r < n; r++) { s[r].temperature = temperature[r]; s[r].top_p = top_p[r]; s[r].top_k = top_k[r]; s[r].seed = seed[r]; }
+    return q4e_engine_par_step((q4e_engine *)e, n, slots, tokens, s, out);
+}
+API uint64_t q4e_api_vram_free(void *e) { return q4e_engine_vram_free((q4e_engine *)e); }
+API uint64_t q4e_api_state_per_pos(void *e) { return q4e_engine_state_per_pos((q4e_engine *)e); }

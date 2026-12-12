@@ -65,6 +65,17 @@ int q4e_engine_step_spec(q4e_engine *e, int32_t token, const q4e_sampling *s, in
 int q4e_engine_mtp(const q4e_engine *e);
 /* Presence penalty for the next samples, with the tokens already present (n = 0: none). */
 void q4e_engine_set_presence(q4e_engine *e, float presence, const int32_t *ids, int n);
+/* Parallel sequences: n extra slots (1..n), any set of them decoded together by q4e_engine_par_step; slot 0 is the sequence the
+ * other calls work on. A host moves a sequence between slots with q4e_engine_par_swap. Needs MTP off. */
+int q4e_engine_par_init(q4e_engine *e, uint32_t n);
+uint32_t q4e_engine_par_n(const q4e_engine *e);
+uint64_t q4e_engine_vram_free(q4e_engine *e);
+uint64_t q4e_engine_state_per_pos(q4e_engine *e);
+uint32_t q4e_engine_par_pos(const q4e_engine *e, uint32_t k);
+void q4e_engine_par_swap(q4e_engine *e, uint32_t i, uint32_t j);
+void q4e_engine_par_reset(q4e_engine *e, uint32_t k);
+void q4e_engine_par_presence(q4e_engine *e, uint32_t k, float presence, const int32_t *ids, int n);
+int q4e_engine_par_step(q4e_engine *e, uint32_t n, const uint32_t *slots, const int32_t *tokens, const q4e_sampling *s, int32_t *out);
 void q4e_engine_stats_get(const q4e_engine *e, q4e_engine_stats *s);
 void q4e_engine_stats_reset(q4e_engine *e);
 

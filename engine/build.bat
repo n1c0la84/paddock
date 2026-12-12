@@ -23,4 +23,7 @@ rem static loader): set WEBVIEW2_SDK to its folder, or it is taken from the NuGe
 if not defined WEBVIEW2_SDK for /d %%d in ("%USERPROFILE%\.nuget\packages\microsoft.web.webview2\*") do set "WEBVIEW2_SDK=%%d"
 if not exist "%WEBVIEW2_SDK%\build\native\include\WebView2.h" (echo missing the NuGet package Microsoft.Web.WebView2: set WEBVIEW2_SDK & exit /b 1)
 cl /nologo /O2 /W3 /MT /EHsc /D_CRT_SECURE_NO_WARNINGS /I"%WEBVIEW2_SDK%\build\native\include" tools\paddock.c tools\appwin.cpp bin\paddock.res "%WEBVIEW2_SDK%\build\native\x64\WebView2LoaderStatic.lib" /Fobin\ /Febin\paddock.exe /link /SUBSYSTEM:WINDOWS || exit /b 1
+rem paddock_server.exe: the same launcher without the window, in the tray only (engine, API, menu and log)
+if not exist bin\srv mkdir bin\srv
+cl /nologo /O2 /W3 /MT /EHsc /D_CRT_SECURE_NO_WARNINGS /DPADDOCK_SERVER /I"%WEBVIEW2_SDK%\build\native\include" tools\paddock.c tools\appwin.cpp bin\paddock.res "%WEBVIEW2_SDK%\build\native\x64\WebView2LoaderStatic.lib" /Fobin\srv\ /Febin\paddock_server.exe /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo built

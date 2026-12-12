@@ -41,6 +41,10 @@ struct q4e_engine {
     int mtp;
     int have_draft, rsaved_ok;   /* a draft for the token after the pending one; saved trunk output of position pos-1 */
     int32_t draft;
+    /* parallel sequences: slot 0 is pos / ple_prev above, slots 1..npar here */
+    uint32_t npar;
+    uint32_t ppos[Q4E_PAR_MAX + 1];
+    int32_t pple[Q4E_PAR_MAX + 1][4];
 };
 
 /* Startup warm-up: the CPU-side experts are loaded into private memory with large unbuffered
@@ -372,6 +376,97 @@ static int32_t mtp_run(q4e_engine *e, int kind, const int32_t *tokens, int32_t i
 
 int q4e_engine_mtp(const q4e_engine *e) { return e->mtp; }
 
+/* ---- parallel sequences (gpu.h) ---- */
+int q4e_engine_par_init(q4e_engine *e, uint32_t n) {
+    if (e->mtp) { fprintf(stderr, "q4e: parallel sequences need MTP off\n"); return -1; }
+    if (q4e_gpu_par_init(e->gpu, n)) return -1;
+    e->npar = n;
+    for (uint32_t k = 1; k <= n; k++) {
+        e->ppos[k] = 0;
+        for (int i = 0; i < 4; i++) e->pple[k][i] = e->m.c.ple_eos_id;
+    }
+    return 0;
+}
+uint32_t q4e_engine_par_n(const q4e_engine *e) { return e->npar; }
+uint64_t q4e_engine_vram_free(q4e_engine *e) { return q4e_gpu_vram_free(e->gpu); }
+/* Bytes of sequence state that one more position adds (the caches): about the same in every slot. */
+uint64_t q4e_engine_state_per_pos(q4e_engine *e) {
+    return (q4e_gpu_state_bytes(e->gpu, 4096) - q4e_gpu_state_bytes(e->gpu, 0)) / 4096;
+}
+uint32_t q4e_engine_par_pos(const q4e_engine *e, uint32_t k) { return k == 0 ? e->pos : e->ppos[k]; }
+static uint32_t *ppos_of(q4e_engine *e, uint32_t k) { return k == 0 ? &e->pos : &e->ppos[k]; }
+static int32_t *pple_of(q4e_engine *e, uint32_t k) { return k == 0 ? e->ple_prev : e->pple[k]; }
+void q4e_engine_par_swap(q4e_engine *e, uint32_t i, uint32_t j) {
+    if (i == j || i > e->npar || j > e->npar) return;
+    uint32_t *pi = ppos_of(e, i), *pj = ppos_of(e, j);
+    q4e_gpu_par_swap(e->gpu, i, j, *pi, *pj);
+    const uint32_t t = *pi; *pi = *pj; *pj = t;
+    int32_t *a = pple_of(e, i), *b = pple_of(e, j);
+    for (int k = 0; k < 4; k++) { const int32_t x = a[k]; a[k] = b[k]; b[k] = x; }
+    e->have_draft = e->rsaved_ok = 0;
+}
+void q4e_engine_par_reset(q4e_engine *e, uint32_t k) {
+    if (k == 0) { q4e_engine_reset(e); return; }
+    if (k > e->npar) return;
+    q4e_gpu_par_reset(e->gpu, k);
+    e->ppos[k] = 0;
+    for (int i = 0; i < 4; i++) e->pple[k][i] = e->m.c.ple_eos_id;
+}
+void q4e_engine_par_presence(q4e_engine *e, uint32_t k, float presence, const int32_t *ids, int n) {
+    q4e_gpu_par_presence(e->gpu, k, presence, ids, n);
+}
+/* One token for each of n slots (distinct, in increasing order, each >= 1): tokens[r] is fed to slots[r] and
+ * out[r] gets its sampled next token. */
+int q4e_engine_par_step(q4e_engine *e, uint32_t n, const uint32_t *slots, const int32_t *tokens, const q4e_sampling *s, int32_t *out) {
+    const q4e_config *c = &e->m.c;
+    if (n == 0 || n > e->npar) return -1;
+    const double t0 = now_s();
+    uint32_t mask = 0;
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t k = slots[r];
+        if (k == 0 || k > e->npar || (r && k <= slots[r - 1])) { fprintf(stderr, "q4e: parallel step: bad slot list\n"); return -1; }
+        mask |= 1u << (k - 1);
+        if (tokens[r] < 0 || (uint32_t)tokens[r] >= c->n_vocab) { fprintf(stderr, "q4e: token %d out of range\n", tokens[r]); return -1; }
+        if (e->ppos[k] >= e->cap) { fprintf(stderr, "q4e: context full (%u) in slot %u\n", e->cap, k); return -1; }
+        q4e_tok_in *in = q4e_gpu_par_in(e->gpu, k);
+        in->token = tokens[r];
+        in->pos = (int32_t)e->ppos[k];
+        in->use_sampled = 0;
+        in->temperature = s[r].temperature; in->top_p = s[r].top_p; in->top_k = s[r].top_k; in->seed = s[r].seed;
+        const double tn = now_s();
+        uint64_t rows[Q4E_MAX_PLE_HEADS];
+        q4e_ple_rows(c, tokens[r], e->pple[k], rows);
+        q4e_ngram_fetch(e->ng, rows, in->ple_emb);
+        e->st.ngram_s += now_s() - tn;
+        q4e_gpu_par_kv_ensure(e->gpu, k, e->ppos[k] + 1);
+    }
+    _mm_sfence();
+    uint32_t na, nb;
+    q4e_gpu_par_halves(e->gpu, n, &na, &nb);
+    q4e_xchgB *xb = q4e_gpu_xchgB(e->gpu);
+    const int32_t seq = q4e_gpu_par_launch(e->gpu, mask);
+    double wait = 0, work = 0;
+    for (uint32_t il = 0; il < c->n_trunk; il++) {
+        serve_slot(e, xb + il, il, na, seq, &wait, &work);
+        if (nb) serve_slot(e, xb + Q4E_MAX_LAYERS + il, il, nb, seq, &wait, &work);
+    }
+    q4e_par_done *dn = q4e_gpu_par_done(e->gpu);
+    const double a = now_s();
+    while (dn->seq != seq) { _mm_pause(); if (now_s() - a > 10) { fprintf(stderr, "q4e: parallel step end stuck\n"); exit(1); } }
+    _mm_lfence();
+    q4e_gpu_graph_sync(e->gpu);
+    wait += now_s() - a;
+    for (uint32_t r = 0; r < n; r++) {
+        out[r] = q4e_gpu_par_out(e->gpu, slots[r])->token;
+        e->ppos[slots[r]]++;
+    }
+    e->st.tokens += n;
+    e->st.expert_s += work;
+    e->st.wait_gpu_s += wait;
+    e->st.total_s += now_s() - t0;
+    return (int)n;
+}
+
 void q4e_engine_set_presence(q4e_engine *e, float presence, const int32_t *ids, int n) {
     q4e_gpu_set_presence(e->gpu, presence, ids, n);
 }
@@ -545,7 +640,44 @@ void q4e_engine_feed(q4e_engine *e, const int32_t *toks, uint32_t n) {
     for (uint32_t k = 0; k < n; k++)
         if (toks[k] < 0 || (uint32_t)toks[k] >= c->n_vocab) { fprintf(stderr, "q4e: token %d out of range\n", toks[k]); exit(1); }
     uint32_t i = 0;
-    if (!nobatch && !e->mtp && n >= Q4E_BBN && q4e_gpu_bb_ok(e->gpu)) {
+    static uint32_t sp_min = 0;
+    if (!sp_min) { const char *v = getenv("Q4E_SP_MIN"); sp_min = v && atoi(v) >= 128 ? (uint32_t)atoi(v) : 512; }
+    if (!nobatch && !e->mtp && !e->route_counts && !e->null_experts && n >= sp_min && q4e_gpu_sp_ok(e->gpu)) {
+        /* long prompts: the streamed prefill, layer by layer over blocks of thousands of tokens, the routed
+         * experts on the GPU (copied from RAM in chunks); below ~512 tokens the copies (~1.6 s) cost more than they save */
+        const uint64_t end = e->pos + n < e->cap ? e->pos + n : e->cap;
+        q4e_gpu_kv_ensure(e->gpu, (uint32_t)end);         /* before sp_begin measures the free VRAM */
+        const uint32_t N = q4e_gpu_sp_begin(e->gpu, (n + 127) / 128 * 128);
+        if (N) {
+            int32_t *th = q4e_gpu_sp_tokens(e->gpu);
+            float *ph = q4e_gpu_sp_ple(e->gpu);
+            while (n - i >= sp_min) {
+                /* the whole rest when it fits, else full blocks; what is left under sp_min goes the usual ways */
+                const uint32_t rem = n - i, nb = (rem + N - 1) / N;      /* equal blocks: each pays the copies once */
+                uint32_t blk = rem <= N ? rem : ((rem + nb - 1) / nb + 127) / 128 * 128;
+                if (blk > N) blk = N;
+                if (e->pos + blk > e->cap) break;
+                const double t0 = now_s();
+                for (uint32_t b = 0; b < blk; b++) {
+                    uint64_t rows[Q4E_MAX_PLE_HEADS];
+                    th[b] = toks[i + b];
+                    q4e_ple_rows(c, toks[i + b], e->ple_prev, rows);
+                    q4e_ngram_fetch(e->ng, rows, ph + (size_t)b * 2048);
+                }
+                const double tg = now_s();
+                e->st.ngram_s += tg - t0;
+                q4e_gpu_sp_run(e->gpu, blk, (int32_t)e->pos);
+                e->st.wait_gpu_s += now_s() - tg;
+                e->st.experts += (uint64_t)blk * c->n_expert_used;
+                e->pos += blk;
+                e->st.tokens += blk;
+                e->st.total_s += now_s() - t0;
+                i += blk;
+            }
+            q4e_gpu_sp_end(e->gpu);
+        }
+    }
+    if (!nobatch && !e->mtp && n - i >= Q4E_BBN && q4e_gpu_bb_ok(e->gpu)) {
         /* long prompts: blocks of Q4E_BBN tokens, trunk on the tensor cores, CPU experts grouped by expert */
         q4e_bb_in *bi = q4e_gpu_bb_in(e->gpu);
         q4e_xchgBB *xb = q4e_gpu_xchgBB(e->gpu);

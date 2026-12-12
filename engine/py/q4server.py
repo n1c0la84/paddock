@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import q4tok  # noqa: E402
-import q4agent, q4sched, q4voice, q4lan, q4qr  # noqa: E402
+import q4agent, q4anthropic, q4par, q4sched, q4voice, q4lan, q4qr  # noqa: E402
 
 import jinja2  # noqa: E402
 
@@ -23,6 +23,8 @@ import jinja2  # noqa: E402
 # allocate much more than 64k next to the trunk (a failed allocation would end the process)
 VARIANTS = ("normal", "uncensored", "cyber")     # model variants: the base, and overlays given with --uncensored / --cyber
 CTX_CHOICES = (8192, 16384, 32768, 65536)
+API_THINKING = ("auto", "on", "off")              # the API's reasoning: as the client asks, always, never
+API_EFFORTS = ("auto", "low", "high", "xhigh")    # effort of the API's reasoning: as the client asks, or this one
 
 
 def _prefix_tail(s, pat):
@@ -34,7 +36,7 @@ def _prefix_tail(s, pat):
 
 
 class Engine:
-    def __init__(self, dll, model, ctx, threads, expert_stats, vram_reserve_mb, verbose=True):
+    def __init__(self, dll, model, ctx, threads, expert_stats, vram_reserve_mb, verbose=True, parallel=0):
         os.add_dll_directory(os.path.dirname(os.path.abspath(dll)))
         self.lib = ctypes.CDLL(os.path.abspath(dll))
         L = self.lib
@@ -50,6 +52,7 @@ class Engine:
                                    ctypes.c_uint32, ctypes.c_uint32]
         L.q4e_api_feed.restype = ctypes.c_int32
         L.q4e_api_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+        L.q4e_api_feed_all.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int]
         L.q4e_api_step_spec.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_uint32, ctypes.c_uint32,
                                         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)]
         L.q4e_api_step_spec.restype = ctypes.c_int
@@ -67,6 +70,13 @@ class Engine:
         self.cache = None         # q4sched.StateCache: sequence states of other conversations
         self.turn_end = None      # token id that ends a chat turn: the end of the system turn becomes a checkpoint
         self.restored = 0         # tokens the last prefill took from the cache instead of feeding them
+        self.presence = (0.0, [])
+        self.par = None           # q4par.Par: generations decode in their own slots, batched
+        if parallel and not self.mtp:
+            try:
+                self.par = q4par.Par(self, parallel)
+            except RuntimeError as ex:
+                print("parallel decoding off: %s" % ex, flush=True)
 
     def pos(self):
         return self.lib.q4e_api_pos(self.e)
@@ -82,6 +92,8 @@ class Engine:
         otherwise the current sequence is saved to the state cache and the longest cached prefix is restored."""
         if self.e is None:
             raise RuntimeError("the engine was reloaded")
+        if self.par is not None and self.par.take(tokens):
+            self.set_presence(*self.presence)        # the swap took slot 0's sampling flags with it
         h = self.hist
         extends = len(h) < len(tokens) and tokens[:len(h)] == h
         self.restored = 0
@@ -110,9 +122,25 @@ class Engine:
             self.hist = list(tokens[:cut])
             self.cache.save(self, prefix=True)
             new = tokens[cut:]
-        if cancel is None:
+        if cancel is None and (self.par is None or len(new) <= self.YIELD_CHUNK or not self.par.busy()):
             arr = (ctypes.c_int32 * len(new))(*new)
             nxt = self.lib.q4e_api_feed(self.e, arr, len(new), *smp)
+            self.hist = list(tokens)
+            return nxt, len(tokens) - base
+        if cancel is None:   # generations are decoding in their slots: read in blocks and let them step in between
+            # blocks of YIELD_CHUNK tokens fed whole (the streamed prefill takes them in one go), the rest with the sampling
+            start, i = len(tokens) - len(new), 0
+            while len(new) - i > self.YIELD_CHUNK:
+                part = new[i:i + self.YIELD_CHUNK]
+                arr = (ctypes.c_int32 * len(part))(*part)
+                tb = time.time()
+                self.lib.q4e_api_feed_all(self.e, arr, len(part))
+                i += len(part)
+                self.hist = list(tokens[:start + i])
+                self.par.yield_lock(time.time() - tb)
+            part = new[i:]
+            arr = (ctypes.c_int32 * len(part))(*part)
+            nxt = self.lib.q4e_api_feed(self.e, arr, len(part), *smp)
             self.hist = list(tokens)
             return nxt, len(tokens) - base
         # background work: feed in blocks, so that interactive work waiting behind it can preempt it
@@ -143,12 +171,21 @@ class Engine:
             return 0
         return cut
 
-    PREEMPT_CHUNK = 512
+    # Blocks of 2048: the streamed prefill pays the copy of the experts once per block (~1.6 s), so smaller blocks
+    # would read slower than the old path; the price is that other chats wait up to ~5 s per block.
+    PREEMPT_CHUNK = 2048
+    YIELD_CHUNK = 2048       # then the decoding rows get their share of time (q4par.SHARE)
+
+    def decoder(self, hold, limit):
+        """After a prefill under hold (q4par.Hold): what to decode with. In a slot of its own when one is free
+        (hold is released: other conversations prefill and decode meanwhile), else in slot 0."""
+        return q4par.decoder(self, hold, limit)
 
     def set_presence(self, presence, ids=()):
         """Presence penalty for the next samples; ids: the tokens of the text being generated so far (the
         sampler then adds each token it samples)."""
         ids = list(ids)
+        self.presence = (presence, ids)
         arr = (ctypes.c_int32 * max(1, len(ids)))(*ids)
         self.lib.q4e_api_set_presence(self.e, float(presence), arr, len(ids))
 
@@ -262,16 +299,16 @@ class _V1Log:
                 break
             n += 1
         self.common, self.held, self.t = n, len(h), time.time()
+        self.where = ""     # now: after the prefill the engine may hold another conversation (parallel slots)
+        if n < min(len(h), len(self.ids)):
+            tok = self.srv.tok
+            self.where = " | diverge al token %d: engine %r, richiesta %r" % (
+                n, tok.decode(h[n:n + 12])[:60], tok.decode(self.ids[n:n + 12])[:60])
 
     def __exit__(self, *exc):
         e, ids = self.srv.engine, self.ids
         fed = len(ids) - max(e.restored, self.common if self.common == self.held else 0)
-        where = ""
-        if self.common < min(self.held, len(ids)):
-            tok = self.srv.tok
-            where = " | diverge al token %d: engine %r, richiesta %r" % (
-                self.common, tok.decode(e.hist[self.common:self.common + 12])[:60] if len(e.hist) > self.common else "",
-                tok.decode(ids[self.common:self.common + 12])[:60])
+        where = self.where
         print("v1: prompt %d token, in comune con l'engine %d di %d, ripristinati dalla cache %d, da leggere ~%d, "
               "strumenti %d, %.1f s%s" % (len(ids), self.common, self.held, e.restored, fed,
                                           len(self.req.get("tools") or []), time.time() - self.t, where),
@@ -294,6 +331,7 @@ class Server:
         tpl = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", self.tok.chat_template)
         self.template = env.from_string(tpl)
         self.variant = args.variant if self._overlay_for(args.variant) else "normal"
+        self.api_thinking, self.api_effort = args.api_thinking, args.api_effort
         self._set_override_env(self.variant)
         self.sched = q4sched.Scheduler()
         self.cache = q4sched.StateCache(args.kv_cache, int(args.kv_cache_gb * (1 << 30))) if args.kv_cache_gb > 0 else None
@@ -338,7 +376,7 @@ class Server:
 
     def _new_engine(self):
         a = self.args
-        e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve)
+        e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve, parallel=0 if a.mtp else a.parallel)
         if self.cache:            # states are valid only for the same weights and context size
             self.cache.tag = "st2|%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
             e.cache = self.cache
@@ -373,21 +411,25 @@ class Server:
         if variant == self.variant and ctx == self.args.ctx:
             return
         old = self.engine
-        with self.sched.use(q4sched.INTERACTIVE, "ricarico il motore"), old.lock:
-            if self.cache:
-                self.cache.save(old)
-            old.lib.q4e_api_free(old.e)
-            old.e = None
-            prev = (self.variant, self.args.ctx)
-            self.variant, self.args.ctx = variant, ctx
-            self._set_override_env(variant)
-            try:
-                self.engine = self._new_engine()
-            except Exception:
-                self.variant, self.args.ctx = prev          # put the previous engine back
-                self._set_override_env(prev[0])
-                self.engine = self._new_engine()
-                raise
+        with self.sched.use(q4sched.INTERACTIVE, "ricarico il motore"):
+            if old.par is not None:
+                old.par.wait_idle()         # the generations decoding in their slots end first
+                old.par.forget()
+            with old.lock:
+                if self.cache:
+                    self.cache.save(old)
+                old.lib.q4e_api_free(old.e)
+                old.e = None
+                prev = (self.variant, self.args.ctx)
+                self.variant, self.args.ctx = variant, ctx
+                self._set_override_env(variant)
+                try:
+                    self.engine = self._new_engine()
+                except Exception:
+                    self.variant, self.args.ctx = prev          # put the previous engine back
+                    self._set_override_env(prev[0])
+                    self.engine = self._new_engine()
+                    raise
         if self.args.ini and os.name == "nt":    # paddock.exe starts with the settings chosen last
             ini = os.path.abspath(self.args.ini)
             ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "variant", variant, ini)
@@ -404,14 +446,23 @@ class Server:
             eff = "off"
         if eff == "medium":
             eff = "high"
+        # the server's own choice (paddock_server's tray menu) wins over the client's
+        if self.api_thinking == "off":
+            eff = "off"
+        elif self.api_thinking == "on" and eff == "off":
+            eff = None
+        if eff != "off" and self.api_effort != "auto":
+            eff = self.api_effort
         if eff is not None:
             kw["reasoning_effort"] = eff
         ctk = req.get("chat_template_kwargs") or {}
         kw.update(ctk)
         return self.template.render(**kw)
 
-    def generate(self, prompt_ids, req, emit):
-        """Runs one generation; emit(kind, text) gets 'reasoning'/'content' deltas. Returns (finish, n_prompt, n_gen, timings)."""
+    def generate(self, prompt_ids, req, emit, hold=None):
+        """Runs one generation; emit(kind, text) gets 'reasoning'/'content' deltas. Returns (finish, n_prompt, n_gen, timings).
+        hold (q4par.Hold): the scheduler turn and engine lock the caller took; after the prefill the decoding goes on
+        in a slot of its own and lets go of them."""
         e = self.engine
         # defaults: Qwen's recommended sampling for the mode (thinking or not); a request can override each value
         d_temp, d_top_p, d_top_k, d_pres = q4agent.sampling(req.get("_thinking", False), self.args)
@@ -436,6 +487,14 @@ class Server:
         e.set_presence(pres)
         nxt, fed = e.prefill(prompt_ids, smp)
         t1 = time.time()
+        d = e.decoder(hold, len(prompt_ids) + max_new + 1) if hold is not None else e
+        try:
+            return self._decode(d, nxt, fed, smp, max_new, stops, thinking, emit, t0, t1)
+        finally:
+            if d is not e:
+                d.close()
+
+    def _decode(self, e, nxt, fed, smp, max_new, stops, thinking, emit, t0, t1):
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         text = ""         # output of the current section, for stop strings
         n = 0
@@ -498,7 +557,7 @@ class Server:
 
 # Under paddock.exe the GUI and /api answer only the app window, which holds the key (PADDOCK_TOKEN) as a cookie.
 # These stay open to anyone on this PC: the launcher's health check and the OpenAI-compatible API.
-OPEN_PATHS = ("/health", "/models", "/completions", "/chat/completions", "/stats")
+OPEN_PATHS = ("/health", "/models", "/completions", "/chat/completions", "/messages", "/messages/count_tokens", "/stats")
 BLOCKED_PAGE = """<!doctype html><html lang="it"><meta charset="utf-8"><title>paddock</title>
 <body style="background:#0c0c0d;color:#ececee;font:15px 'Segoe UI',sans-serif;display:grid;place-items:center;height:90vh">
 <div style="max-width:420px"><h2 style="font-weight:600">paddock si usa dalla sua app</h2>
@@ -656,6 +715,8 @@ def make_handler(srv):
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
                     "cyber_available": bool(srv.args.cyber),
+                    "api_thinking": srv.api_thinking, "api_effort": srv.api_effort,
+                    "parallel": srv.engine.par.n if srv.engine.par is not None else 0,
                     "sched": srv.sched.status(), "kv_cache": srv.cache.info() if srv.cache else None,
                     "voice": srv.voice.info() if srv.voice else {"available": False}}))
             if p == "/api/events":
@@ -703,14 +764,25 @@ def make_handler(srv):
                 if not s:
                     return self._json(404, {"error": {"message": "no such session"}})
                 return self._json(200, srv.agent.session_json(s))
-            if self.path.rstrip("/") in ("/v1/models", "/models"):
-                return self._json(200, {"object": "list", "data": [{"id": srv.model_name, "object": "model", "owned_by": "q4e"}]})
+            gp = self.path.split("?")[0].rstrip("/")
+            if gp in ("/v1/models", "/models") or gp.startswith(("/v1/models/", "/models/")):
+                # one model, in the OpenAI and the Anthropic shape at once; any id asked for is this model
+                m = {"id": srv.model_name, "object": "model", "owned_by": "q4e", "type": "model",
+                     "display_name": srv.model_name, "created_at": "2026-01-01T00:00:00Z"}
+                if gp.count("/") > (2 if gp.startswith("/v1/") else 1):
+                    return self._json(200, dict(m, id=urllib.parse.unquote(gp.rsplit("/", 1)[1])))
+                return self._json(200, {"object": "list", "data": [m], "has_more": False,
+                                        "first_id": m["id"], "last_id": m["id"]})
             if self.path.rstrip("/") == "/health":
                 return self._json(200, {"status": "ok"})
             if self.path.rstrip("/") == "/stats":
                 s = srv.engine.stats()
-                return self._json(200, {"tokens": s[0], "ms_per_token": 1e3 * s[1] / max(s[0], 1),
-                                        "vram_expert_hits": s[6] / max(s[5], 1)})
+                out = {"tokens": s[0], "ms_per_token": 1e3 * s[1] / max(s[0], 1), "vram_expert_hits": s[6] / max(s[5], 1)}
+                par = srv.engine.par
+                if par is not None:   # parallel steps: rows per step above 1 means conversations shared the GPU
+                    out["parallel"] = {"slots": par.n, "steps": par.steps, "rows": par.rows_stepped,
+                                       "decoding": len(par.active())}
+                return self._json(200, out)
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
@@ -731,9 +803,11 @@ def make_handler(srv):
                 req = json.loads(self.rfile.read(n) or b"{}")
             except Exception as ex:  # noqa: BLE001
                 return self._json(400, {"error": {"message": f"bad JSON: {ex}"}})
-            path = self.path.rstrip("/")
+            path = self.path.split("?")[0].rstrip("/")          # Claude Code posts /v1/messages?beta=true
             if path.startswith("/api/"):
                 return self._api(path, req)
+            if path in ("/v1/messages", "/messages", "/v1/messages/count_tokens", "/messages/count_tokens"):
+                return self._anthropic(req, path.endswith("count_tokens"))
             chat = path in ("/v1/chat/completions", "/chat/completions")
             if not chat and path not in ("/v1/completions", "/completions"):
                 return self._json(404, {"error": {"message": "not found"}})
@@ -751,7 +825,7 @@ def make_handler(srv):
             rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(req.get("stream"))
-            with srv.sched.use(q4sched.INTERACTIVE, "API"), srv.engine.lock, _V1Log(srv, ids, req):
+            with q4par.Hold(srv.sched.use(q4sched.INTERACTIVE, "API"), srv.engine.lock) as hold, _V1Log(srv, ids, req):
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -783,7 +857,7 @@ def make_handler(srv):
                         else:
                             sse(chunk({"content": s}))
                     try:
-                        finish, fed, ng, tm = srv.generate(ids, req, emit)
+                        finish, fed, ng, tm = srv.generate(ids, req, emit, hold)
                         if split:
                             calls = _openai_calls(split.close(), req.get("tools"))
                             for k, tc in enumerate(calls):
@@ -803,7 +877,7 @@ def make_handler(srv):
                 else:
                     parts = {"reasoning": [], "content": []}
                     try:
-                        finish, fed, ng, tm = srv.generate(ids, req, lambda k, s: parts[k].append(s))
+                        finish, fed, ng, tm = srv.generate(ids, req, lambda k, s: parts[k].append(s), hold)
                     except ValueError as ex:
                         return self._json(400, {"error": {"message": str(ex)}})
                     content = "".join(parts["content"])
@@ -828,6 +902,82 @@ def make_handler(srv):
                         body = {"id": rid, "object": "text_completion", "created": created, "model": srv.model_name,
                                 "choices": [{"index": 0, "text": content, "finish_reason": finish}], "usage": usage, "timings": timing}
                     self._json(200, body)
+        def _anthropic(self, req, count_only):
+            """The Anthropic Messages API (q4anthropic)."""
+            dump = os.environ.get("Q4_ANTHROPIC_DUMP")      # a file: every request is appended to it, for debugging
+            if dump:
+                with open(dump, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(req, ensure_ascii=False) + "\n")
+            try:
+                oreq = q4anthropic.to_openai(req)
+                prompt = srv.render(oreq)
+                oreq["_thinking"] = prompt.endswith("<think>")
+                ids = srv.tok.encode(prompt)
+            except Exception as ex:  # noqa: BLE001
+                return self._json(400, q4anthropic.error("invalid_request_error", "%s: %s" % (type(ex).__name__, ex)))
+            if count_only:
+                return self._json(200, {"input_tokens": len(ids)})
+            if len(ids) >= srv.args.ctx - 1:
+                # the words Anthropic's API uses: Claude Code then compacts the conversation and tries again
+                return self._json(400, q4anthropic.error(
+                    "invalid_request_error", "prompt is too long: %d tokens > %d maximum" % (len(ids), srv.args.ctx - 1)))
+            mid = "msg_" + uuid.uuid4().hex[:24]
+            model = str(req.get("model") or srv.model_name)
+            with q4par.Hold(srv.sched.use(q4sched.INTERACTIVE, "API"), srv.engine.lock) as hold, _V1Log(srv, ids, oreq):
+                if not oreq.get("stream"):
+                    parts = {"reasoning": [], "content": []}
+                    try:
+                        finish, fed, ng, tm = srv.generate(ids, oreq, lambda k, x: parts[k].append(x), hold)
+                    except ValueError as ex:
+                        return self._json(400, q4anthropic.error("invalid_request_error", str(ex)))
+                    content, calls = "".join(parts["content"]), []
+                    if oreq.get("tools") and TOOL_OPEN in content:
+                        i = content.find(TOOL_OPEN)
+                        calls = q4anthropic.tool_uses(content[i:], oreq["tools"])
+                        if calls:
+                            content = content[:i].rstrip()
+                    blocks = []
+                    if parts["reasoning"]:
+                        blocks.append({"type": "thinking", "thinking": "".join(parts["reasoning"]), "signature": ""})
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                    blocks += calls
+                    return self._json(200, q4anthropic.message(mid, model, blocks, finish, len(ids), ng))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+                def send(event, obj):
+                    data = ("event: %s\ndata: %s\n\n" % (event, json.dumps(obj, ensure_ascii=False))).encode()
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                    self.wfile.flush()
+                try:
+                    w = q4anthropic.Stream(send, mid, model, len(ids))
+                    split = ToolSplit(w.text) if oreq.get("tools") else None
+
+                    def emit(kind, x):
+                        if kind == "reasoning":
+                            w.thinking(x)
+                        elif split:
+                            split.feed(x)
+                        else:
+                            w.text(x)
+                    try:
+                        finish, fed, ng, tm = srv.generate(ids, oreq, emit, hold)
+                    except ValueError as ex:
+                        w.error(str(ex))
+                    else:
+                        calls = q4anthropic.tool_uses(split.close(), oreq["tools"]) if split else []
+                        for b in calls:
+                            w.tool_use(b)
+                        w.finish(finish, calls, ng)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
         def _api(self, path, req):
             ag = srv.agent
             if path == "/api/approve":
@@ -859,6 +1009,8 @@ def make_handler(srv):
                 return self._json(200, {"ok": bool(srv.voice and srv.voice.path)})
             if path == "/api/unqueue":
                 return self._json(200, {"queued": ag.unqueue(str(req.get("session", "")), str(req.get("id", "")))})
+            if path == "/api/job_stop":
+                return self._json(200, {"ok": ag.job_stop(str(req.get("session", "")), str(req.get("id", "")))})
             if path == "/api/stop":
                 return self._json(200, {"ok": ag.stop(str(req.get("session", "")))})
             if path == "/api/delete":
@@ -876,6 +1028,17 @@ def make_handler(srv):
                     return self._json(200, {"ok": True, "variant": srv.variant, "seconds": round(time.time() - t0, 1)})
                 except Exception as ex:  # noqa: BLE001
                     return self._json(500, {"error": {"message": "%s: %s" % (type(ex).__name__, ex)}})
+            if path == "/api/defaults":         # reasoning of the API's answers (paddock_server's tray menu)
+                th, ef = req.get("thinking", srv.api_thinking), req.get("effort", srv.api_effort)
+                if th not in API_THINKING or ef not in API_EFFORTS:
+                    return self._json(400, {"error": {"message": "thinking: %s; effort: %s" % (
+                        ", ".join(API_THINKING), ", ".join(API_EFFORTS))}})
+                srv.api_thinking, srv.api_effort = th, ef
+                if srv.args.ini and os.name == "nt":
+                    ini = os.path.abspath(srv.args.ini)
+                    ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "api_thinking", th, ini)
+                    ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "api_effort", ef, ini)
+                return self._json(200, {"ok": True, "thinking": th, "effort": ef})
             if path == "/api/ctx":
                 try:
                     n = int(req.get("ctx", 0))
@@ -978,8 +1141,8 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--presence-penalty", type=float, default=q4agent.PRESENCE_THINK,
-                    help="presence penalty with reasoning on (Qwen: 0 by default, 0-2 against endless repetition); "
-                         "without reasoning it is Qwen's 1.5")
+                    help="presence penalty (Qwen: 0-2 against endless repetition; 1.5 without reasoning, but "
+                         "it mixes languages in long code answers)")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--expert-stats", default=os.path.join(HERE, "..", "work", "route_stats.bin"))
     ap.add_argument("--vram-reserve", type=int, default=0, help="MB of VRAM left free after the expert cache (0: 640)")
@@ -989,6 +1152,10 @@ def main():
                          "that measured (alternating A/B, 12 steady runs each) at least the decode speed of the old engine: "
                          "48.7 against 47.7 tok/s; 853 was ~1 tok/s slower. Each 100 experts cost ~170 MB of VRAM")
     ap.add_argument("--mtp", action="store_true", help="MTP speculative decoding (same output; faster only where drafts are cheap)")
+    ap.add_argument("--parallel", type=int, default=3,
+                    help="conversations that decode at the same time, each in its own sequence slot in VRAM and stepped "
+                         "together in one GPU graph (0: one at a time; at most 4; off with --mtp). Measured on the "
+                         "RTX 4060 Laptop: 37 tok/s for one, 52 in all for two, 62 for four")
     ap.add_argument("--name", default=None)
     ap.add_argument("--workspace", default=os.getcwd(), help="default folder of the GUI agent's tools")
     ap.add_argument("--sessions", default=os.path.join(os.path.expanduser("~"), ".paddock", "sessions"),
@@ -1017,6 +1184,10 @@ def main():
                     help="Whisper model for the GUI microphone: a folder or a Hugging Face id already downloaded ('' turns it off)")
     ap.add_argument("--idle-compact", type=float, default=120,
                     help="seconds without engine work after which big chats are compacted in the background (0: never)")
+    ap.add_argument("--api-thinking", choices=API_THINKING, default="auto",
+                    help="reasoning of /v1 answers: auto (as the request asks), on (always), off (never)")
+    ap.add_argument("--api-effort", choices=API_EFFORTS, default="auto",
+                    help="reasoning effort of /v1 answers: auto (as the request asks), low, high or xhigh")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     if args.mtp:

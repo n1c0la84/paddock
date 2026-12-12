@@ -5,7 +5,9 @@ engine never re-reads a conversation it is already in. Tool calls use Qwen4's na
 (<tool_call><function=NAME><parameter=KEY>value</parameter></function></tool_call>).
 
 Tools:
-- files and shell, as in ds4 (list, read/more, search, write, edit, shell = PowerShell, visit_page);
+- files and shell, as in ds4 (list, read/more, search, write, edit, shell = PowerShell, visit_page); shell can also
+  start a command in the background (q4jobs: job_output reads it, job_stop ends it, and the model is told when it
+  ends);
 - Windows, through direct Win32 calls (q4wintools: processes, windows, clipboard, registry, event log, ...);
 - agents: spawn_agent starts a subagent with its own context on a self-contained task and returns its report;
   board is a shared note board of a team.
@@ -19,7 +21,9 @@ automatically near the end of the context, and in the background while the engin
 Tools that change something or read private data wait for the user's approval unless auto-approve is on.
 """
 import codecs, fnmatch, html, json, os, re, subprocess, sys, threading, time, urllib.request, uuid
-import q4mcp, q4sched, q4skills, q4wintools
+import q4jobs, q4mcp, q4par, q4sched, q4skills, q4wintools
+
+_TL = threading.local()       # per thread: the id of the tool call running in it
 
 MAX_STEPS = 30            # tool rounds per user message (lead / single agent)
 MAX_SUB_STEPS = 20        # tool rounds of one subagent task
@@ -47,9 +51,16 @@ FILE_TOOLS = [
     {"name": "edit", "description": "Replace exactly one old text match in a file.",
      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"},
                                                      "new": {"type": "string"}}, "required": ["path", "old", "new"]}},
-    {"name": "shell", "description": "Run a PowerShell command in the workspace and return its output.",
-     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_sec": {"type": "integer"}},
+    {"name": "shell", "description": "Run a PowerShell command in the workspace and return its output. With "
+                                     "background=true it starts the command and returns at once with a job id.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_sec": {"type": "integer"},
+                                                     "background": {"type": "boolean"}},
                     "required": ["command"]}},
+    {"name": "job_output", "description": "New output and status of a background command (id from shell with "
+                                          "background=true); without id, the list of background commands.",
+     "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "all": {"type": "boolean"}}}},
+    {"name": "job_stop", "description": "Stop a background command and everything it started.",
+     "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
     {"name": "visit_page", "description": "Download a URL and return its text.",
      "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
 ]
@@ -82,7 +93,7 @@ AGENT_TOOLS = [
 ]
 SCHEMAS = {t["name"]: t for t in FILE_TOOLS + q4wintools.TOOLS + AGENT_TOOLS}
 NEEDS_APPROVAL = {"write", "edit", "shell", "visit_page"} | q4wintools.NEEDS_APPROVAL
-READONLY = {"list", "read", "more", "search", "system_info", "processes", "windows_list", "registry_read",
+READONLY = {"list", "read", "more", "search", "job_output", "system_info", "processes", "windows_list", "registry_read",
             "event_log", "now", "board", "skill"}
 TOOL_TYPES = {n: {k: v.get("type", "string") for k, v in t["parameters"]["properties"].items()} for n, t in SCHEMAS.items()}
 FILE_NAMES = [t["name"] for t in FILE_TOOLS]
@@ -115,6 +126,10 @@ _COMMON_RULES = (
     "exactly once in the current file, otherwise edit fails for safety. To insert text, use an exact unique anchor "
     "as old and the anchor plus the added text as new.\n"
     "- shell runs PowerShell (not bash) with the workspace as the current directory.\n"
+    "- For a command that keeps running or takes more than a minute or two (a server, a long scan, a build, a "
+    "download), use shell with background=true: it returns a job id at once and you keep working. Check it with "
+    "job_output when you need its output, end it with job_stop when it is no longer needed. You are told when a "
+    "background command ends, so do not poll it in a loop or wait with sleep.\n"
     "- Before building a tool yourself (a port scanner, a downloader, a converter), check with Get-Command whether "
     "the program made for the job is already installed (for example nmap, git, ffmpeg, 7z, curl.exe) and use it.\n"
     "- shell is not the only way: for complex work (parsing, data analysis, network protocols, cryptography, "
@@ -137,7 +152,8 @@ AGENT_SYSTEM = (
     "# Rules\n\n" + _COMMON_RULES +
     "- spawn_agent hands a self-contained piece of work (a broad search, an independent change, a review) to a "
     "subagent with a fresh context and returns its report. Use it when the work would fill your own context; "
-    "do quick things yourself. Subagents run one at a time on this machine.\n"
+    "do quick things yourself. Several spawn_agent calls in one turn run at the same time: use that for "
+    "independent pieces of work, and never give two of them the same files to change.\n"
     "- start_team starts a whole team (a lead plus workers) on a goal. Use it when the user asks for a team or a "
     "squadra, or for large work with several parts (for example code, tests and review).\n"
     "- Tools named mcp__<server>__<tool> come from MCP servers the user configured.\n"
@@ -150,8 +166,10 @@ LEAD_SYSTEM = (
     "- Break the user's request into tasks. For each, call spawn_agent with a role (e.g. researcher, coder, "
     "reviewer, tester, sysadmin) and a self-contained task: what to do, which files or parts of the system, and "
     "what to report back. Workers start with an empty context: everything they need must be in the task.\n"
-    "- Workers run one at a time on this machine; each returns a report. Check reports, then delegate the next "
-    "step (for example a reviewer or tester after a coder), or fix the plan.\n"
+    "- Several spawn_agent calls in one turn run at the same time, each returning its report: put independent "
+    "tasks in one turn (never two workers changing the same files), and tasks that need another's result in a "
+    "later turn. Check reports, then delegate the next step (for example a reviewer or tester after a coder), "
+    "or fix the plan.\n"
     "- Use board to keep the plan and decisions where every worker can read them (action=post); workers post "
     "their findings there too.\n"
     "- You can read files and check the system yourself, but do not edit: delegate changes.\n"
@@ -340,7 +358,7 @@ class Tools:
         os.replace(tmp, p)
         return "edited %s" % p
 
-    def t_shell(self, command, timeout_sec=120):
+    def t_shell(self, command, timeout_sec=120, background=False):
         t = max(1, min(int(timeout_sec), 3600))
         try:
             r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -449,8 +467,9 @@ LENGTH_CONTINUE = 2               # continuations of a generation cut by the tok
 
 # Sampling as the Qwen4 model card recommends (Best Practices): with reasoning temperature 1.0, top_p 0.95, top_k 20;
 # without, temperature 0.7, top_p 0.8, top_k 20 and presence penalty 1.5. No greedy decoding. The card allows a
-# presence penalty of 0 to 2 against endless repetition (higher values can mix languages): with reasoning paddock
-# uses a light one, set with --presence-penalty.
+# presence penalty of 0 to 2 against endless repetition (higher values can mix languages). paddock uses a light
+# one in both modes, set with --presence-penalty: at 1.5 a long code answer (the same identifiers and symbols over
+# thousands of tokens) drifted into Chinese words, the mixing the card warns about.
 PRESENCE_THINK = 0.5
 
 
@@ -458,7 +477,7 @@ def sampling(thinking, args=None):
     """(temperature, top_p, top_k, presence penalty) for a generation with or without reasoning."""
     if thinking:
         return 1.0, 0.95, 20, getattr(args, "presence_penalty", PRESENCE_THINK)
-    return 0.7, 0.8, 20, 1.5
+    return 0.7, 0.8, 20, getattr(args, "presence_penalty", PRESENCE_THINK)
 
 
 # A 4-bit model can fall into a generation loop: the same block of text written again and again (a wordlist in a
@@ -644,6 +663,8 @@ class Agent:
         self.skill_dirs = list(skill_dirs)
         self.idle_compact = True
         self.idle_after = IDLE_COMPACT_AFTER
+        self.jobs = q4jobs.Jobs(os.path.join(store_dir, "jobs"), on_end=self._job_ended)
+        self.job_notes = {}       # session id -> notes of ended background commands, for the next tool result
         threading.Thread(target=self._idle_worker, daemon=True).start()
 
     # ---- tool registry: built-in tools, MCP tools, skills ----
@@ -813,9 +834,10 @@ class Agent:
     def state_of(self, sid):
         r = self.runs.get(sid)
         n = len(self.pending.get(sid, ()))
+        jobs = [j.info() for j in self.jobs.of(sid) if j.running()]
         if not r or r.done:
-            return {"state": "idle", "queue_pos": 0, "pending": n}
-        return {"state": r.state, "queue_pos": r.queue_pos, "pending": n}
+            return {"state": "idle", "queue_pos": 0, "pending": n, "jobs": jobs}
+        return {"state": r.state, "queue_pos": r.queue_pos, "pending": n, "jobs": jobs}
 
     def pending_of(self, sid):
         return [dict(m) for m in self.pending.get(sid, ())]
@@ -881,7 +903,7 @@ class Agent:
                 return
             m = q.pop(0)
         try:
-            self.start(s, m["text"], None, temperature, max_tokens)
+            self.start(s, m["text"], None, temperature, max_tokens, auto=m.get("auto"))
         except ValueError:
             with self.lock:
                 self.pending.setdefault(s.id, []).insert(0, m)
@@ -995,9 +1017,10 @@ class Agent:
 
         def on_wait(pos, holder):
             emit({"type": "queued", "position": pos, "holder": holder})
-        with srv.sched.use(prio, label, on_wait):
+        with q4par.Hold(srv.sched.use(prio, label, on_wait), srv.engine.lock) as hold:
             e = srv.engine
-            with e.lock:
+            d = None        # what decodes: a slot of its own (hold released) or slot 0
+            try:
                 h = e.hist
                 resume = len(h) < len(c.tokens) and c.tokens[:len(h)] == h
                 if not quiet:
@@ -1009,6 +1032,7 @@ class Agent:
                 restored = e.restored
                 if not quiet:
                     emit({"type": "prefill_done", "fed": fed, "seconds": round(t1 - t0, 3), "restored": restored})
+                d = e.decoder(hold, len(c.tokens) + max_new + 2)
                 dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 gen, pending, tool_text = [], "", (tool_prefix if cont == "tool" else "")
                 off = self._enc("<think></think>")
@@ -1060,7 +1084,7 @@ class Agent:
                         break
                     gen.append(nxt)
                     route(dec.decode(tok.token_bytes(nxt)))
-                    nxt = e.step(nxt, smp)
+                    nxt = d.step(nxt, smp)
                     if len(gen) >= REP_SPAN and len(gen) % REP_EVERY == 0 and _repeat_period(gen):
                         finish = "loop"
                         break
@@ -1068,8 +1092,8 @@ class Agent:
                     # the engine may hold a token past gen (a speculative one): keep it, so that a continuation
                     # extends what the engine holds instead of reading the whole conversation again
                     done = c.tokens + gen
-                    extra = e.hist[len(done):] if e.hist[:len(done)] == done else []
-                    nxt = e.pending[0] if e.pending else nxt     # sampled, not fed yet
+                    extra = d.hist[len(done):] if d.hist[:len(done)] == done else []
+                    nxt = d.pending[0] if d.pending else nxt     # sampled, not fed yet
                     if nxt in srv.stop_ids:
                         finish = "stop" if finish == "length" else finish
                     else:
@@ -1077,9 +1101,12 @@ class Agent:
                     for t in extra:
                         gen.append(t)
                         route(dec.decode(tok.token_bytes(t)))
-                    e.pending = []
+                    d.pending = []
                 route(dec.decode(b"", final=True), final=True)
                 t2 = time.time()
+            finally:
+                if d is not None:
+                    d.close()
         if finish in ("steered", "loop") and mode == "reasoning":
             gen = gen + self._enc("\n</think>\n\n")      # close the reasoning cut short
         c.tokens = c.tokens + gen
@@ -1249,6 +1276,8 @@ class Agent:
             if not s.board:
                 return True, "the board is empty"
             return True, _clip("\n\n".join("[%d] %s: %s" % (i + 1, n["who"], n["text"]) for i, n in enumerate(s.board)))
+        if name in ("job_output", "job_stop") or (name == "shell" and args.get("background")):
+            return self._job_tool(s, c, name, args, emit)
         tools = Tools(c.workspace)
         tools.last_read = c.last_read
         if name in q4wintools.FUNCS:
@@ -1273,7 +1302,7 @@ class Agent:
         def cemit(d):                      # a grandchild's events already carry their own agent id
             emit(d if "agent" in d else dict(d, agent=aid))
         emit({"type": "agent_start", "agent": aid, "parent": parent.aid, "kind": child.kind, "role": child.role,
-              "task": task, "readonly": readonly})
+              "task": task, "readonly": readonly, "call": getattr(_TL, "call", "")})
         try:
             report = self._loop(s, child, cemit, max_steps, opts)
         except ValueError as ex:
@@ -1346,40 +1375,155 @@ class Agent:
                        "then call goal_done again." % _clip(report, 4000))
 
     # ---- the agent loop: generate, run the tool calls, feed the results back, repeat ----
+    def _par_agents(self):
+        """How many subagents may generate at once: the engine's parallel slots (1 without them)."""
+        par = getattr(self.srv.engine, "par", None)
+        return par.n if par is not None else 1
+
+    def _call(self, s, c, name, args, emit, opts, cid=None, announced=False):
+        """One tool call of conversation c, with its approval: returns (output for the model, good)."""
+        cid = cid or uuid.uuid4().hex[:10]
+        need = self._needs_ok(s, name)
+        if not announced:
+            emit({"type": "tool_call", "id": cid, "name": name, "args": args, "needs_approval": need})
+        allowed = self._approve(cid, opts["cancel"], s, name) if need else True
+        if opts["cancel"].is_set():
+            ok, out = False, "cancelled by the user"
+        elif not allowed:
+            ok, out = False, "The user denied this action. Do not retry it; ask the user what to do instead."
+        else:
+            _TL.call = cid                 # a subagent's card goes after the call that started it
+            ok, out = self._exec(s, c, name, args, emit, opts)
+        emit({"type": "tool_result", "id": cid, "ok": ok, "output": out, "denied": not allowed})
+        good = ok and not _looks_failed(name, out)
+        dup = self._ledger_match(c, name, args) if allowed and name in DUP_TOOLS else None
+        if dup:
+            out = out + "\n\n" + DUP_NOTE % dup
+            emit({"type": "notice", "text": "Azione già fatta prima in questo lavoro: avvisato il modello."})
+        if allowed and not opts["cancel"].is_set():
+            self._ledger_add(c, name, args, good)
+        return out, good and not dup
+
+    def _calls_parallel(self, s, c, calls, idx, results, oks, emit, opts):
+        """Runs several spawn_agent calls at the same time, at most as many as the engine's parallel slots: their
+        generations decode together in one GPU step (q4par), while prefills take turns."""
+        idx = list(idx)
+        cids = {}
+        for k in idx:                      # every card first, so the GUI shows them all at once
+            cids[k] = uuid.uuid4().hex[:10]
+            emit({"type": "tool_call", "id": cids[k], "name": calls[k][0], "args": calls[k][1],
+                  "needs_approval": self._needs_ok(s, calls[k][0])})
+        emit({"type": "notice", "text": "%d subagenti lavorano in parallelo." % len(idx)})
+        gate = threading.Semaphore(self._par_agents())
+
+        def work(k):
+            with gate:
+                try:
+                    results[k], oks[k] = self._call(s, c, calls[k][0], calls[k][1], emit, opts, cids[k], True)
+                except Exception as ex:  # noqa: BLE001
+                    results[k], oks[k] = "the subagent failed: %s: %s" % (type(ex).__name__, ex), False
+                    emit({"type": "tool_result", "id": cids[k], "ok": False, "output": results[k], "denied": False})
+        ts = [threading.Thread(target=work, args=(k,), daemon=True) for k in idx]
+        for t in ts:
+            t.start()
+            time.sleep(0.05)               # in order: the first one asks the scheduler first
+        for t in ts:
+            t.join()
+
     def _run_calls(self, s, c, calls, emit, opts, after=None):
         """Runs the tool calls of the assistant turn that c.tokens ends with, closes that turn and opens the
         next one after the tool results. The engine is free while tools run and approvals wait.
         after(oks) may return a note from the harness, appended to the last result."""
-        results, oks = [], []
-        for name, args in calls:
-            cid = uuid.uuid4().hex[:10]
-            need = self._needs_ok(s, name)
-            emit({"type": "tool_call", "id": cid, "name": name, "args": args, "needs_approval": need})
-            allowed = self._approve(cid, opts["cancel"], s, name) if need else True
-            if opts["cancel"].is_set():
-                ok, out = False, "cancelled by the user"
-            elif not allowed:
-                ok, out = False, "The user denied this action. Do not retry it; ask the user what to do instead."
-            else:
-                ok, out = self._exec(s, c, name, args, emit, opts)
-            emit({"type": "tool_result", "id": cid, "ok": ok, "output": out, "denied": not allowed})
-            good = ok and not _looks_failed(name, out)
-            dup = self._ledger_match(c, name, args) if allowed and name in DUP_TOOLS else None
-            if dup:
-                out = out + "\n\n" + DUP_NOTE % dup
-                emit({"type": "notice", "text": "Azione già fatta prima in questo lavoro: avvisato il modello."})
-            if allowed and not opts["cancel"].is_set():
-                self._ledger_add(c, name, args, good)
-            results.append(out)
-            oks.append(good and not dup)
+        results, oks = [None] * len(calls), [None] * len(calls)
+        i = 0
+        while i < len(calls):
+            j = i
+            while j < len(calls) and calls[j][0] == "spawn_agent":
+                j += 1
+            if j - i >= 2 and self._par_agents() > 1:
+                self._calls_parallel(s, c, calls, range(i, j), results, oks, emit, opts)
+                i = j
+                continue
+            results[i], oks[i] = self._call(s, c, calls[i][0], calls[i][1], emit, opts)
+            i += 1
         note = after(oks) if after else ""
         if note and results:
             results[-1] = results[-1] + "\n\n" + note
+        if results and c is self.roots.get(s.id):            # background commands that ended meanwhile
+            with self.lock:
+                jn = self.job_notes.pop(s.id, [])
+            for t, short in jn:
+                results[-1] = results[-1] + "\n\n" + t
+                emit({"type": "notice", "text": short})
         c.tokens = c.tokens + self._close_assistant()
         for r in results:
             c.tokens = c.tokens + self._tool_turn(r)
         c.tokens = c.tokens + self._assistant_open(c)
         c.open = True
+
+    # ---- background commands (q4jobs) ----
+    def _job_tool(self, s, c, name, args, emit):
+        jobs = self.jobs
+        if name == "shell":
+            cmd = str(args.get("command", "")).strip()
+            if not cmd:
+                return False, "shell needs a command"
+            try:
+                j = jobs.start(s.id, cmd, c.workspace)
+            except (ValueError, OSError) as ex:
+                return False, str(ex)
+            emit({"type": "job", "job": j.info()})
+            time.sleep(1.5)                  # what it prints at once (a server's address, an early error)
+            return True, ("Started in the background as job %s. You will be told when it ends; job_output id=%s "
+                          "reads its output, job_stop id=%s stops it.\n\n%s" % (j.id, j.id, j.id, jobs.read(j)))
+        jid = args.get("id")
+        if name == "job_output" and not jid:
+            return True, jobs.listing(s.id)
+        j = jobs.get(jid, s.id)
+        if not j:
+            return False, "no background command %r in this chat. %s" % (jid, jobs.listing(s.id))
+        if name == "job_output":
+            return True, _clip(jobs.read(j, bool(args.get("all"))))
+        if not jobs.stop(j):
+            return True, "job %s had already %s" % (j.id, j.status())
+        emit({"type": "job", "job": j.info()})
+        return True, "stopped.\n" + jobs.read(j)
+
+    def jobs_of(self, sid):
+        return [j.info() for j in self.jobs.of(sid)]
+
+    def job_stop(self, sid, jid):
+        j = self.jobs.get(jid, sid)
+        return bool(j) and self.jobs.stop(j)
+
+    def _job_ended(self, j):
+        """From the job's watcher thread. A command stopped on purpose needs no news; otherwise the model is told:
+        in the next tool result if its chat is working, else in a turn of its own."""
+        if j.stopped:
+            return
+        note = self.jobs.end_note(j)
+        short = "Comando in background %s finito (%s): il modello è stato avvisato." % (
+            j.id, "uscita %s" % j.code)
+        with self.lock:
+            r = self.runs.get(j.sid)
+            if r and not r.done and not r.closing:
+                self.job_notes.setdefault(j.sid, []).append((note, short))
+                return
+            if r and not r.done:             # the run is ending: its queue starts this turn next
+                self.pending.setdefault(j.sid, []).append({"id": uuid.uuid4().hex[:10], "text": note, "auto": short})
+                return
+        try:
+            s = self.get(j.sid)
+        except Exception:  # noqa: BLE001
+            return
+        if s is None:
+            return
+        try:
+            self.start(s, note, None, None, 4096, auto=short.replace("il modello è stato avvisato",
+                                                                    "il modello riprende"))
+        except ValueError:                   # a message started meanwhile
+            with self.lock:
+                self.pending.setdefault(j.sid, []).append({"id": uuid.uuid4().hex[:10], "text": note, "auto": short})
 
     # ---- the log of the calls made: repeated attempts, and what survives compaction ----
     def _ledger_add(self, c, name, args, ok):
@@ -1539,7 +1683,7 @@ class Agent:
         c.tokens = c.tokens + (self._close_assistant() if c.open else []) + turn + self._assistant_open(c)
         c.open = True
 
-    def start(self, s, message, auto_approve=None, temperature=None, max_tokens=4096):
+    def start(self, s, message, auto_approve=None, temperature=None, max_tokens=4096, auto=None):
         """Starts working on a user message in a background thread; returns its Run."""
         with self.lock:
             r = self.runs.get(s.id)
@@ -1550,7 +1694,7 @@ class Agent:
             self.runs[s.id] = r
             self.sessions[s.id] = s
             s.updated = time.time()
-        threading.Thread(target=self._run, args=(s, r, message, auto_approve, temperature, max_tokens),
+        threading.Thread(target=self._run, args=(s, r, message, auto_approve, temperature, max_tokens, auto),
                          daemon=True).start()
         return r
 
@@ -1561,7 +1705,9 @@ class Agent:
             return True
         return False
 
-    def _run(self, s, r, message, auto_approve, temperature, max_tokens):
+    def _run(self, s, r, message, auto_approve, temperature, max_tokens, auto=None):
+        """auto: a turn the harness started (a background command ended), shown as this notice instead of the
+        user's bubble; message is then the note the model gets."""
         items = []
 
         def ev(d):
@@ -1578,7 +1724,7 @@ class Agent:
         opts = {"temperature": temperature, "max_tokens": max_tokens, "cancel": r.cancel,
                 "steer": r.steer_evt, "run": r}
         try:
-            ev({"type": "user", "text": message})
+            ev({"type": "notice", "text": auto} if auto else {"type": "user", "text": message})
             if not s.title:
                 s.title = message.strip().splitlines()[0][:70] if message.strip() else "(senza titolo)"
             c = self._root(s)
@@ -1592,6 +1738,8 @@ class Agent:
                 if r.steer:
                     self.pending[s.id] = r.steer + self.pending.get(s.id, [])
                     r.steer = []
+                for t, short in self.job_notes.pop(s.id, []):     # ended jobs the model was not told of yet
+                    self.pending.setdefault(s.id, []).append({"id": uuid.uuid4().hex[:10], "text": t, "auto": short})
             c = self.roots.get(s.id)
             if c is not None:
                 s.tokens, s.open = c.tokens, c.open

@@ -551,10 +551,12 @@ static void mv_b(cudaStream_t s, const dmat &W, const float *const *x, float *co
     if (loop) { for (uint32_t b = 0; b < nb; b++) mv(s, W, x[b], y[b]); return; }
     const bool kq = (W.type == T_Q5_K || W.type == T_Q6_K);
     const bool fits = kq ? (use_mvq(W) && W.ncols * 8 <= MVQB_SMEM) : true;
-    if ((nb != 2 && nb != 8) || !fits) { for (uint32_t b = 0; b < nb; b++) mv(s, W, x[b], y[b]); return; }
+    if (nb > 8 || (nb != 2 && nb != 8 && !(nb == 3 || nb == 4)) || !fits) { for (uint32_t b = 0; b < nb; b++) mv(s, W, x[b], y[b]); return; }
+    /* 3 rows run as 4: the extra one repeats row 0 (same input, same result written twice) */
     bptr P;
     for (uint32_t b = 0; b < 8; b++) { P.x[b] = x[b < nb ? b : 0]; P.y[b] = y[b < nb ? b : 0]; }
-#define MVB_T(TT, Q) do { if (nb == 2) mvB_t<TT, 2>(s, W, P, n, Q); else mvB_t<TT, 8>(s, W, P, n, Q); } while (0)
+#define MVB_T(TT, Q) do { if (nb == 2) mvB_t<TT, 2>(s, W, P, n, Q); else if (nb <= 4) mvB_t<TT, 4>(s, W, P, n, Q); \
+                             else mvB_t<TT, 8>(s, W, P, n, Q); } while (0)
     switch (W.type) {
     case T_F32: MVB_T(T_F32, false); break;
     case T_F16: MVB_T(T_F16, false); break;
@@ -1250,10 +1252,19 @@ struct q4e_gpu {
     cudaGraphExec_t graph_m[Q4E_MTP_KINDS], graph_v;
     int32_t hseq;          /* host copy of the token sequence number */
     struct bbstate *bb;    /* big batches (gpu_bb.cuh), allocated on first use */
+    struct spstate *sp;    /* streamed prefill (gpu_sp.cuh), allocated on first use */
+    int32_t *hlut;         /* host copy of elut */
     struct kvreg *kv[Q4E_MAX_LAYERS * 2];   /* KV caches in reserved address space, mapped as the positions grow */
     int nkv;
     size_t kv_pp, kv_gran;  /* bytes per position of one cache; mapping granularity */
     uint32_t kv_npos;       /* positions mapped in every cache */
+    /* parallel sequences (q4e_gpu_par_*): slots 1..npar, each decoded by a view with its own states */
+    uint32_t npar;
+    struct pslot *ps[Q4E_PAR_MAX + 1];    /* host bookkeeping (free) */
+    q4e_gpu *vp[Q4E_PAR_MAX];
+    cudaGraphExec_t graph_p[1 << Q4E_PAR_MAX];   /* by the mask of the slots decoded */
+    q4e_par_done *pdh, *pdd;
+    uint8_t *swapbuf;
 };
 
 static void *dalloc(q4e_gpu *g, size_t n) {
@@ -1276,10 +1287,12 @@ static CUmemAllocationProp kv_prop() {
     return pr;
 }
 #define CKD(x) do { CUresult r_ = (x); if (r_ != CUDA_SUCCESS) { fprintf(stderr, "q4e cuda driver: %s = %d (%s:%d)\n", #x, (int)r_, __FILE__, __LINE__); exit(1); } } while (0)
-static void *kv_reserve(q4e_gpu *g, size_t bytes, size_t per_pos) {
+static void *kv_reserve_in(q4e_gpu *g, kvreg **list, int *nlist, size_t bytes, size_t per_pos);
+static void *kv_reserve(q4e_gpu *g, size_t bytes, size_t per_pos) { return kv_reserve_in(g, g->kv, &g->nkv, bytes, per_pos); }
+static void *kv_reserve_in(q4e_gpu *g, kvreg **list, int *nlist, size_t bytes, size_t per_pos) {
     static int full = -1;
     if (full < 0) { const char *v = getenv("Q4E_KV_FULL"); full = v && *v == '1'; }
-    if (full || g->nkv >= Q4E_MAX_LAYERS * 2) return dalloc(g, bytes);
+    if (full || *nlist >= Q4E_MAX_LAYERS * 2) return dalloc(g, bytes);
     const CUmemAllocationProp pr = kv_prop();
     if (!g->kv_gran) CKD(cuMemGetAllocationGranularity(&g->kv_gran, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     kvreg *r = (kvreg *)calloc(1, sizeof(kvreg));
@@ -1287,18 +1300,20 @@ static void *kv_reserve(q4e_gpu *g, size_t bytes, size_t per_pos) {
     if (r->res / g->kv_gran > 4096) { free(r); return dalloc(g, bytes); }
     CKD(cuMemAddressReserve(&r->base, r->res, 0, 0, 0));
     g->kv_pp = per_pos;
-    g->kv[g->nkv++] = r;
+    list[(*nlist)++] = r;
     return (void *)r->base;
 }
-extern "C" void q4e_gpu_kv_ensure(q4e_gpu *g, uint32_t npos) {
+static void kv_ensure_in(q4e_gpu *g, kvreg **list, int nlist, uint32_t *kv_npos, uint32_t npos);
+extern "C" void q4e_gpu_kv_ensure(q4e_gpu *g, uint32_t npos) { kv_ensure_in(g, g->kv, g->nkv, &g->kv_npos, npos); }
+static void kv_ensure_in(q4e_gpu *g, kvreg **list, int nlist, uint32_t *kv_npos, uint32_t npos) {
     if (npos > g->cap) npos = g->cap;
-    if (!g->nkv || npos <= g->kv_npos) return;
+    if (!nlist || npos <= *kv_npos) return;
     const CUmemAllocationProp pr = kv_prop();
     CUmemAccessDesc ad; memset(&ad, 0, sizeof ad);
     ad.location = pr.location; ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     const size_t want = (size_t)npos * g->kv_pp;
-    for (int i = 0; i < g->nkv; i++) {
-        kvreg *r = g->kv[i];
+    for (int i = 0; i < nlist; i++) {
+        kvreg *r = list[i];
         while (r->mapped < want && r->mapped < r->res) {
             CUmemGenericAllocationHandle h;
             CKD(cuMemCreate(&h, g->kv_gran, &pr, 0));
@@ -1309,16 +1324,18 @@ extern "C" void q4e_gpu_kv_ensure(q4e_gpu *g, uint32_t npos) {
             g->vram += g->kv_gran;
         }
     }
-    g->kv_npos = npos;
+    *kv_npos = npos;
 }
 /* Gives back the chunks past npos positions (the GPU must be idle). */
-static void kv_trim(q4e_gpu *g, uint32_t npos) {
-    if (!g->nkv) return;
+static void kv_trim_in(q4e_gpu *g, kvreg **list, int nlist, uint32_t *kv_npos, uint32_t npos);
+static void kv_trim(q4e_gpu *g, uint32_t npos) { kv_trim_in(g, g->kv, g->nkv, &g->kv_npos, npos); }
+static void kv_trim_in(q4e_gpu *g, kvreg **list, int nlist, uint32_t *kv_npos, uint32_t npos) {
+    if (!nlist) return;
     const size_t keep = (size_t)npos * g->kv_pp;
     CK(cudaDeviceSynchronize());
     uint32_t mapped = g->cap;
-    for (int i = 0; i < g->nkv; i++) {
-        kvreg *r = g->kv[i];
+    for (int i = 0; i < nlist; i++) {
+        kvreg *r = list[i];
         while (r->nh && r->mapped - g->kv_gran >= keep && r->mapped > keep) {
             r->mapped -= g->kv_gran;
             CKD(cuMemUnmap(r->base + r->mapped, g->kv_gran));
@@ -1328,7 +1345,7 @@ static void kv_trim(q4e_gpu *g, uint32_t npos) {
         const uint32_t p = (uint32_t)(r->mapped / g->kv_pp);
         if (p < mapped) mapped = p;
     }
-    g->kv_npos = mapped;
+    *kv_npos = mapped;
 }
 
 static uint32_t gtype(uint32_t t) {
@@ -1621,6 +1638,9 @@ extern "C" void q4e_gpu_free(q4e_gpu *g) {
     if (g->graph_ready) { cudaGraphExecDestroy(g->graph); cudaGraphExecDestroy(g->graph_nohead); }
     cudaStreamDestroy(g->st);
     cudaDeviceReset();
+    for (uint32_t k = 1; k <= g->npar; k++) { free(g->ps[k]); free(g->vp[k - 1]); }
+    free(g->sp);
+    free(g->hlut);
     free(g);
 }
 
@@ -2060,7 +2080,7 @@ extern "C" uint32_t q4e_gpu_expert_cache(q4e_gpu *g, const uint32_t *order, uint
         lut[order[s]] = (int32_t)s;
     }
     CK(cudaMemcpy(g->elut, lut, (size_t)c->n_trunk * c->n_expert * sizeof(int32_t), cudaMemcpyHostToDevice));
-    free(lut);
+    g->hlut = lut;         /* kept: the streamed prefill knows which experts it need not copy */
     g->nslots = ns;
     return ns;
 }
@@ -2184,7 +2204,7 @@ static void batch_setup(q4e_gpu *g) {
         g->vb[b] = v;
     }
     const q4e_config *c = &g->c;
-    g->bseqd = (int32_t *)dalloc(g, 16);
+    if (!g->bseqd) g->bseqd = (int32_t *)dalloc(g, 16);   /* shared with the parallel graphs: one counter for q4e_xchgB */
     cudaGraph_t gr;
     CK(cudaStreamBeginCapture(g->st, cudaStreamCaptureModeThreadLocal));
     btok T;
@@ -2403,4 +2423,322 @@ extern "C" void q4e_gpu_spec_restore(q4e_gpu *g) {
     CK(cudaMemcpyAsync(g->ple_hist, g->snap_ple, (size_t)(c->ple_conv - 1) * c->ple_ngram * c->n_embd * c->n_hc * sizeof(float), cudaMemcpyDeviceToDevice, g->st));
 }
 
+/* ------------------------------------------------------------------ parallel sequences */
+
+struct pslot {
+    float *lin_state[Q4E_MAX_LAYERS], *lin_hist[Q4E_MAX_LAYERS];
+    __half *kc[Q4E_MAX_LAYERS], *vc[Q4E_MAX_LAYERS];
+    float *ik[Q4E_MAX_LAYERS], *bk[Q4E_MAX_LAYERS];
+    float *ple_hist;
+    uint8_t *seen;
+    q4e_tok_in *inh;               /* slot 0: the engine's own; else its view's */
+    kvreg *kv[Q4E_MAX_LAYERS * 2]; int nkv; uint32_t npos;   /* slots >= 1: their own KV reservations */
+};
+struct ptok { const q4e_tok_in *in[Q4E_PAR_MAX]; dtok *t[Q4E_PAR_MAX]; };
+
+__global__ void k_beginP(ptok P, uint32_t n, int32_t *seqd) {
+    const uint32_t b = threadIdx.x;
+    if (b == 0) *seqd = *seqd + 1;
+    if (b < n) { P.t[b]->token = P.in[b]->token; P.t[b]->pos = P.in[b]->pos; P.t[b]->seq = P.t[b]->seq + 1; }
+}
+__global__ void k_doneP(q4e_par_done *d, const int32_t *seqd) { __threadfence_system(); d->seq = *seqd; }
+
+static size_t lin_state_bytes(const q4e_config *c) { return (size_t)c->lin_v_heads * c->lin_head_dim * c->lin_head_dim * sizeof(float); }
+static size_t lin_hist_bytes(const q4e_config *c) {
+    return (size_t)(c->lin_conv - 1) * (2 * c->lin_k_heads + c->lin_v_heads) * c->lin_head_dim * sizeof(float);
+}
+static size_t ple_hist_bytes(const q4e_config *c) { return (size_t)(c->ple_conv - 1) * c->ple_ngram * c->n_embd * c->n_hc * sizeof(float); }
+
+/* Slot 0 as a pslot: pointers to the engine's own states (its KV reservations stay in g). */
+static void slot0(q4e_gpu *g, pslot *p) {
+    memset(p, 0, sizeof *p);
+    for (uint32_t il = 0; il < g->c.n_trunk; il++) {
+        const dlayer *d = &g->L[il];
+        p->lin_state[il] = d->lin_state; p->lin_hist[il] = d->lin_hist;
+        p->kc[il] = d->kc; p->vc[il] = d->vc; p->ik[il] = d->ik; p->bk[il] = d->bk;
+    }
+    p->ple_hist = g->ple_hist; p->seen = g->seen; p->inh = g->inh;
+}
+static pslot *slot_of(q4e_gpu *g, uint32_t k, pslot *tmp) {
+    if (k == 0) { slot0(g, tmp); return tmp; }
+    return g->ps[k];
+}
+
+/* The spans of a slot's state for the first pos positions, in a fixed order (two slots give equal lengths). */
+static int pspans(q4e_gpu *g, const pslot *p, uint32_t pos, void **ptr, size_t *len, int max) {
+    const q4e_config *c = &g->c;
+    int n = 0;
+#define SPAN(p_, n_) do { if (n >= max) return -1; ptr[n] = (void *)(p_); len[n] = (size_t)(n_); n++; } while (0)
+    for (uint32_t il = 0; il < c->n_trunk; il++) {
+        if (p->lin_state[il]) { SPAN(p->lin_state[il], lin_state_bytes(c)); SPAN(p->lin_hist[il], lin_hist_bytes(c)); }
+        if (p->kc[il]) {
+            SPAN(p->kc[il], (size_t)pos * c->n_head_kv * c->head_dim * sizeof(__half));
+            SPAN(p->vc[il], (size_t)pos * c->n_head_kv * c->head_dim * sizeof(__half));
+            SPAN(p->ik[il], (size_t)c->idx_ratio * c->idx_head_dim * sizeof(float));
+            SPAN(p->bk[il], (size_t)(pos / c->idx_ratio + 1) * c->idx_head_dim * sizeof(float));
+        }
+    }
+    SPAN(p->ple_hist, ple_hist_bytes(c));
+    SPAN(p->seen, c->n_vocab);
+#undef SPAN
+    return n;
+}
+
+extern "C" uint32_t q4e_gpu_par_n(const q4e_gpu *g) { return g->npar; }
+extern "C" uint64_t q4e_gpu_vram_free(q4e_gpu *g) { (void)g; size_t fr = 0, tot = 0; CK(cudaMemGetInfo(&fr, &tot)); return fr; }
+
+extern "C" void q4e_gpu_par_kv_ensure(q4e_gpu *g, uint32_t k, uint32_t npos) {
+    if (k == 0) { q4e_gpu_kv_ensure(g, npos); return; }
+    pslot *p = g->ps[k];
+    kv_ensure_in(g, p->kv, p->nkv, &p->npos, npos);
+}
+
+extern "C" int q4e_gpu_par_init(q4e_gpu *g, uint32_t n) {
+    if (g->npar) return g->npar == n ? 0 : -1;
+    if (n == 0 || n > Q4E_PAR_MAX || g->mtp) return -1;
+    const q4e_config *c = &g->c;
+    if (c->n_embd > 2048) return -1;
+    const uint64_t v0 = g->vram;
+    for (uint32_t k = 1; k <= n; k++) {
+        pslot *p = (pslot *)calloc(1, sizeof(pslot));
+        for (uint32_t il = 0; il < c->n_trunk; il++) {
+            const dlayer *d = &g->L[il];
+            if (d->lin_state) {
+                p->lin_state[il] = (float *)dalloc(g, lin_state_bytes(c));
+                p->lin_hist[il] = (float *)dalloc(g, lin_hist_bytes(c));
+            }
+            if (d->kc) {
+                const size_t kv = (size_t)g->cap * c->n_head_kv * c->head_dim * sizeof(__half);
+                const size_t pp = (size_t)c->n_head_kv * c->head_dim * sizeof(__half);
+                p->kc[il] = (__half *)kv_reserve_in(g, p->kv, &p->nkv, kv, pp);
+                p->vc[il] = (__half *)kv_reserve_in(g, p->kv, &p->nkv, kv, pp);
+                p->ik[il] = (float *)dalloc(g, (size_t)c->idx_ratio * c->idx_head_dim * sizeof(float));
+                p->bk[il] = (float *)dalloc(g, (size_t)(g->cap / c->idx_ratio + 1) * c->idx_head_dim * sizeof(float));
+            }
+        }
+        p->ple_hist = (float *)dalloc(g, ple_hist_bytes(c));
+        p->seen = (uint8_t *)dalloc(g, c->n_vocab);
+        /* its view: a copy of the engine with its own activations, sampling and states */
+        q4e_gpu *v = (q4e_gpu *)malloc(sizeof(q4e_gpu));
+        *v = *g;
+        v->vram = 0;
+        alloc_acts(v);
+        v->logits = (float *)dalloc(v, (size_t)c->n_vocab * sizeof(float));
+        v->sampled = (int32_t *)dalloc(v, 16);
+        g->vram += v->vram;
+        CK(cudaHostAlloc((void **)&v->inh, sizeof(q4e_tok_in), cudaHostAllocMapped));
+        memset(v->inh, 0, sizeof(q4e_tok_in));
+        CK(cudaHostGetDevicePointer((void **)&v->ind, v->inh, 0));
+        CK(cudaHostAlloc((void **)&v->outh, sizeof(q4e_tok_out), cudaHostAllocMapped));
+        memset(v->outh, 0, sizeof(q4e_tok_out));
+        CK(cudaHostGetDevicePointer((void **)&v->outd, v->outh, 0));
+        for (uint32_t il = 0; il < c->n_trunk; il++) {
+            dlayer *d = &v->L[il];
+            d->lin_state = p->lin_state[il]; d->lin_hist = p->lin_hist[il];
+            d->kc = p->kc[il]; d->vc = p->vc[il]; d->ik = p->ik[il]; d->bk = p->bk[il];
+        }
+        v->ple_hist = p->ple_hist; v->seen = p->seen;
+        v->graph_ready = 0; v->batch_ready = 0; v->bthr = NULL; v->npar = 0;
+        p->inh = v->inh;
+        g->ps[k] = p;
+        g->vp[k - 1] = v;
+    }
+    g->swapbuf = (uint8_t *)dalloc(g, (size_t)16 << 20);
+    CK(cudaHostAlloc((void **)&g->pdh, sizeof(q4e_par_done), cudaHostAllocMapped));
+    memset(g->pdh, 0, sizeof(q4e_par_done));
+    CK(cudaHostGetDevicePointer((void **)&g->pdd, g->pdh, 0));
+    if (!g->bseqd) g->bseqd = (int32_t *)dalloc(g, 16);
+    CK(cudaDeviceSynchronize());
+    g->npar = n;
+    fprintf(stderr, "q4e: %u parallel sequence slots, %.1f MB of VRAM (plus their caches as they grow)\n", n,
+            (double)(g->vram - v0) / (1 << 20));
+    return 0;
+}
+
+extern "C" void q4e_gpu_par_swap(q4e_gpu *g, uint32_t i, uint32_t j, uint32_t pos_i, uint32_t pos_j) {
+    if (i == j) return;
+    const uint32_t m = pos_i > pos_j ? pos_i : pos_j;
+    q4e_gpu_par_kv_ensure(g, i, m);
+    q4e_gpu_par_kv_ensure(g, j, m);
+    pslot ta, tb;
+    pslot *a = slot_of(g, i, &ta), *b = slot_of(g, j, &tb);
+    enum { MAXS = 8 * Q4E_MAX_LAYERS + 8 };
+    void *pa[MAXS], *pb[MAXS]; size_t la[MAXS], lb[MAXS];
+    const int na = pspans(g, a, m, pa, la, MAXS), nb = pspans(g, b, m, pb, lb, MAXS);
+    if (na < 0 || na != nb) { fprintf(stderr, "q4e cuda: slot swap: state layouts differ\n"); exit(1); }
+    const size_t CH = (size_t)16 << 20;
+    CK(cudaStreamSynchronize(g->st));
+    for (int s = 0; s < na; s++) {
+        for (size_t o = 0; o < la[s]; o += CH) {
+            const size_t k = la[s] - o < CH ? la[s] - o : CH;
+            uint8_t *x = (uint8_t *)pa[s] + o, *y = (uint8_t *)pb[s] + o;
+            CK(cudaMemcpyAsync(g->swapbuf, x, k, cudaMemcpyDeviceToDevice, g->st));
+            CK(cudaMemcpyAsync(x, y, k, cudaMemcpyDeviceToDevice, g->st));
+            CK(cudaMemcpyAsync(y, g->swapbuf, k, cudaMemcpyDeviceToDevice, g->st));
+        }
+    }
+    CK(cudaStreamSynchronize(g->st));
+    const float t = a->inh->presence; a->inh->presence = b->inh->presence; b->inh->presence = t;
+}
+
+extern "C" void q4e_gpu_par_reset(q4e_gpu *g, uint32_t k) {
+    if (k == 0) { q4e_gpu_reset(g); return; }
+    const q4e_config *c = &g->c;
+    pslot *p = g->ps[k];
+    for (uint32_t il = 0; il < c->n_trunk; il++)
+        if (p->lin_state[il]) {
+            CK(cudaMemsetAsync(p->lin_state[il], 0, lin_state_bytes(c), g->st));
+            CK(cudaMemsetAsync(p->lin_hist[il], 0, lin_hist_bytes(c), g->st));
+        }
+    CK(cudaMemsetAsync(p->ple_hist, 0, ple_hist_bytes(c), g->st));
+    CK(cudaStreamSynchronize(g->st));
+    kv_trim_in(g, p->kv, p->nkv, &p->npos, 0);
+}
+
+extern "C" void q4e_gpu_par_presence(q4e_gpu *g, uint32_t k, float presence, const int32_t *ids, int n) {
+    if (k == 0) { q4e_gpu_set_presence(g, presence, ids, n); return; }
+    const uint32_t V = g->c.n_vocab;
+    uint8_t *h = (uint8_t *)calloc(V, 1);
+    for (int i = 0; i < n; i++) if (ids[i] >= 0 && (uint32_t)ids[i] < V) h[ids[i]] = 1;
+    CK(cudaStreamSynchronize(g->st));
+    CK(cudaMemcpy(g->ps[k]->seen, h, V, cudaMemcpyHostToDevice));
+    free(h);
+    g->ps[k]->inh->presence = presence;
+}
+
+extern "C" q4e_tok_in *q4e_gpu_par_in(q4e_gpu *g, uint32_t k) { return g->ps[k]->inh; }
+extern "C" q4e_tok_out *q4e_gpu_par_out(q4e_gpu *g, uint32_t k) { return g->vp[k - 1]->outh; }
+extern "C" q4e_par_done *q4e_gpu_par_done(q4e_gpu *g) { return g->pdh; }
+
+/* Rows per half: all rows in one half, so that each trunk matrix is read once for all of them (mv_b batches 2, 4
+ * and 8 rows). Q4E_PAR_SPLIT=1: two halves, pipelined (the CPU serves one half's experts while the GPU runs the
+ * other), measured slower on an 8 GB laptop card: 2 rows 36 tok/s against 53. */
+extern "C" void q4e_gpu_par_halves(const q4e_gpu *g, uint32_t n, uint32_t *na, uint32_t *nb) {
+    (void)g;
+    static int split = -1;
+    if (split < 0) split = getenv("Q4E_PAR_SPLIT") && *getenv("Q4E_PAR_SPLIT") == '1';
+    if (n <= 1 || !split) { *na = n; *nb = 0; return; }
+    *na = (n + 1) / 2; *nb = n - *na;
+}
+
+/* One half, layer il, up to the expert request: as enq_pre_B, with each row's own states. */
+static void enq_pre_P(q4e_gpu **V, uint32_t nb, uint32_t il, q4e_xchgB *xc, const int32_t *seqd) {
+    q4e_gpu *g = V[0];
+    const q4e_config *c = &g->c;
+    const dlayer *d = &g->L[il];               /* weights (the same in every view) */
+    const uint32_t E = c->n_embd, hc = c->n_hc, K = c->n_expert_used, Fs = c->n_ff_shexp;
+    const float *X[Q4E_HALF]; float *Y[Q4E_HALF];
+#define ROWS for (uint32_t b = 0; b < nb; b++)
+#define MVP(W, xf, yf) do { ROWS { X[b] = V[b]->xf; Y[b] = V[b]->yf; } mv_b(g->st, W, X, Y, nb); } while (0)
+    const int cached = g->nslots && il < c->n_trunk;
+    if (il == c->ple_layer) ROWS enq_ple(V[b], &V[b]->L[il], &V[b]->ind->ple_emb[0]);
+    hc_mix_B(V, nb, offsetof(dlayer, hc_attn_norm), offsetof(dlayer, hc_attn_down), offsetof(dlayer, hc_attn_up), 0, il);
+    if (q4e_layer_is_linear(c, il)) {
+        const uint32_t Hk = c->lin_k_heads, Hv = c->lin_v_heads, D = c->lin_head_dim;
+        const uint32_t k_dim = Hk * D, conv_dim = 2 * k_dim + Hv * D;
+        MVP(d->lin_qkvz, mixed, qkvz);
+        MVP(d->lin_ba, mixed, ba);
+        ROWS {
+            q4e_gpu *v = V[b];
+            const dlayer *dv = &v->L[il];
+            k_lin_conv<<<(conv_dim + 255) / 256, 256, 0, g->st>>>(v->qkvz, dv->lin_hist, d->lin_conv, v->conv, conv_dim, c->lin_conv);
+            k_lin_qknorm<<<2 * Hk, 128, 0, g->st>>>(v->conv, D, Hk);
+            k_delta<128><<<Hv, 128, 0, g->st>>>(dv->lin_state, v->conv, v->conv + k_dim, v->conv + 2 * k_dim, v->ba, d->lin_a, d->lin_dt,
+                                                 v->qkvz + conv_dim, d->lin_norm, v->o, Hk, Hv, c->rms_eps);
+        }
+        MVP(d->lin_out, o, blk);
+    } else {
+        const uint32_t H = c->n_head, Hkv = c->n_head_kv, D = c->head_dim;
+        MVP(d->attn_q, mixed, qg);
+        MVP(d->attn_k, mixed, kraw);
+        MVP(d->attn_v, mixed, vraw);
+        MVP(d->idx_q, mixed, qi);
+        MVP(d->idx_k, mixed, ikraw);
+        const uint32_t kb = c->idx_top_k / c->idx_ratio, maxb = g->cap / c->idx_ratio + 1;
+        ROWS {
+            q4e_gpu *v = V[b];
+            const dlayer *dv = &v->L[il];
+            k_attn_prep<<<H + Hkv, 256, 0, g->st>>>(v->qg, v->kraw, v->vraw, d->attn_qn, d->attn_kn, g->freq, v->tok, v->q, v->agate,
+                                                     dv->kc, dv->vc, H, Hkv, D, c->n_rot / 2, c->rms_eps);
+            k_idx_prep<<<c->idx_heads + 1, 128, 0, g->st>>>(v->qi, v->ikraw, d->idx_qn, d->idx_kn, g->freq, v->tok, dv->ik, dv->bk,
+                                                            c->idx_heads, c->idx_head_dim, c->idx_ratio, c->n_rot / 2, c->rms_eps);
+            k_idx_score<<<(maxb * 32 + 255) / 256, 256, 0, g->st>>>(v->qi, dv->bk, v->tok, v->score, c->idx_heads, c->idx_ratio, kb);
+            k_select<<<1, 1024, 0, g->st>>>(v->score, v->tok, v->sel, v->n_sel, c->idx_ratio, kb);
+            k_attn<<<H, 256, 0, g->st>>>(v->q, v->agate, dv->kc, dv->vc, v->sel, v->n_sel, v->o, H, Hkv, D);
+        }
+        MVP(d->attn_out, o, blk);
+    }
+    ROWS k_hc_combine<<<(E * hc + 255) / 256, 256, 0, g->st>>>(V[b]->R, V[b]->blk, V[b]->inj_a, E, hc);
+    hc_mix_B(V, nb, offsetof(dlayer, hc_ffn_norm), offsetof(dlayer, hc_ffn_down), offsetof(dlayer, hc_ffn_up), 1, il);
+    MVP(d->router, mixed, rl);
+    ROWS k_route<<<1, 32, 0, g->st>>>(V[b]->rl, c->n_expert, K, V[b]->ids, V[b]->wts, NULL, V[b]->tok,
+                                       cached ? g->elut + il * c->n_expert : NULL, V[b]->gslot);
+    bpub P;
+    for (uint32_t b = 0; b < Q4E_HALF; b++) {
+        const uint32_t bb = b < nb ? b : 0;
+        P.x[b] = V[bb]->mixed; P.ids[b] = V[bb]->ids; P.w[b] = V[bb]->wts; P.slot[b] = cached ? V[bb]->gslot : NULL;
+    }
+    k_publishB<<<nb, 256, 0, g->st>>>(P, xc, E, K);
+    k_reqB<<<1, 1, 0, g->st>>>(xc, seqd);
+    MVP(d->sh_gate, mixed, sh_g);
+    MVP(d->sh_up, mixed, sh_u);
+    ROWS k_silu_mul<<<(Fs + 255) / 256, 256, 0, g->st>>>(V[b]->sh_g, V[b]->sh_u, V[b]->sh_h, Fs);
+    MVP(d->sh_down, sh_h, sh_y);
+    MVP(d->sh_inp, mixed, sh_s);
+    if (cached) ROWS enq_experts(V[b], il);
+#undef MVP
+#undef ROWS
+}
+
+static void par_capture(q4e_gpu *g, uint32_t mask) {
+    const q4e_config *c = &g->c;
+    q4e_gpu *R[Q4E_PAR_MAX];
+    uint32_t n = 0;
+    for (uint32_t k = 1; k <= g->npar; k++) if (mask >> (k - 1) & 1) R[n++] = g->vp[k - 1];
+    uint32_t na, nb;
+    q4e_gpu_par_halves(g, n, &na, &nb);
+    q4e_gpu **VA = R, **VB = R + na;
+    q4e_xchgB *XA = g->xbd, *XB = g->xbd + Q4E_MAX_LAYERS;
+    cudaGraph_t gr;
+    CK(cudaStreamBeginCapture(g->st, cudaStreamCaptureModeThreadLocal));
+    ptok P;
+    for (uint32_t r = 0; r < Q4E_PAR_MAX; r++) { const uint32_t rr = r < n ? r : 0; P.in[r] = R[rr]->ind; P.t[r] = R[rr]->tok; }
+    k_beginP<<<1, 32, 0, g->st>>>(P, n, g->bseqd);
+    for (uint32_t r = 0; r < n; r++) enq_embed(R[r]);
+    enq_pre_P(VA, na, 0, XA, g->bseqd);
+    if (nb) enq_pre_P(VB, nb, 0, XB, g->bseqd);
+    for (uint32_t il = 0; il < c->n_trunk; il++) {
+        enq_post_B(VA, na, XA + il, g->bseqd);
+        if (il + 1 < c->n_trunk) enq_pre_P(VA, na, il + 1, XA + il + 1, g->bseqd);
+        if (nb) {
+            enq_post_B(VB, nb, XB + il, g->bseqd);
+            if (il + 1 < c->n_trunk) enq_pre_P(VB, nb, il + 1, XB + il + 1, g->bseqd);
+        }
+    }
+    /* output head: the vocabulary matrix read once per pair of rows */
+    const float *X[Q4E_PAR_MAX]; float *Y[Q4E_PAR_MAX];
+    for (uint32_t r = 0; r < n; r++) {
+        enq_hc_mix(R[r], g->out_hc_norm, g->out_hc_down, g->out_hc_up, NULL);
+        X[r] = R[r]->mixed; Y[r] = R[r]->logits;
+    }
+    mv_b(g->st, g->output, X, Y, n);
+    for (uint32_t r = 0; r < n; r++) {
+        q4e_gpu *v = R[r];
+        k_sample<<<1, 1024, 0, g->st>>>(v->logits, c->n_vocab, v->ind, v->tok, v->sampled, v->outd, v->seen);
+    }
+    k_doneP<<<1, 1, 0, g->st>>>(g->pdd, g->bseqd);
+    CK(cudaStreamEndCapture(g->st, &gr));
+    CK(cudaGraphInstantiate(&g->graph_p[mask], gr, 0));
+    CK(cudaGraphDestroy(gr));
+}
+
+extern "C" int32_t q4e_gpu_par_launch(q4e_gpu *g, uint32_t mask) {
+    if (mask == 0 || mask >= (1u << g->npar)) { fprintf(stderr, "q4e cuda: par_launch: slots %#x of %u\n", mask, g->npar); exit(1); }
+    if (!g->graph_p[mask]) par_capture(g, mask);
+    ++g->bseq;
+    launch_async(g, g->graph_p[mask]);
+    return g->bseq;
+}
+
 #include "gpu_bb.cuh"
+#include "gpu_sp.cuh"

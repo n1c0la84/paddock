@@ -75,19 +75,21 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, ui
 }
 
 #define TC_M 64
-#define TC_N 32
+#define TC_N 64
+#define TC_NT (TC_N / 8)
 #define TC_LD (256 + 16)
-/* Y[t][r] = W.row(r) . X[t]: block = 64 rows x 32 tokens, 4 warps of 16 rows x 4 tiles of 8 tokens. */
+/* Y[t][r] = W.row(r) . X[t]: block = 64 rows x 64 tokens, 4 warps of 16 rows x 8 tiles of 8 tokens. */
 template <int T> __global__ void __launch_bounds__(128) k_tc(dmat W, const int8_t *__restrict__ xq, const float *__restrict__ xd,
                                                              const int32_t *__restrict__ xs, float *Y, uint32_t ldy, uint32_t n) {
     __shared__ __align__(16) int8_t Ws[TC_M][TC_LD];
     __shared__ __align__(16) int8_t Xs[TC_N][TC_LD];
-    __shared__ float Wa[TC_M][16], Wm[TC_M][16], Xd[TC_N][8], Xm[TC_N][16];
+    __shared__ float Wa[TC_M][16], Wm[TC_M][16], Xd[TC_N][8];
+    __shared__ int16_t Xm[TC_N][16];   /* sums of 16 int8: |s| <= 2032 */
     const uint32_t C = W.ncols, r0 = blockIdx.x * TC_M, t0 = blockIdx.y * TC_N;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3;
-    float acc[4][4];
+    float acc[TC_NT][4];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TC_NT; i++)
 #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
     for (uint32_t kb = 0; kb < C; kb += 256) {
@@ -99,7 +101,7 @@ template <int T> __global__ void __launch_bounds__(128) k_tc(dmat W, const int8_
         }
         for (uint32_t i = tid; i < TC_N * 16; i += 128) {
             const uint32_t t = i >> 4, j = i & 15;
-            Xm[t][j] = t0 + t < n ? (float)xs[(uint64_t)(t0 + t) * (C / 16) + kb / 16 + j] : 0.0f;
+            Xm[t][j] = t0 + t < n ? (int16_t)xs[(uint64_t)(t0 + t) * (C / 16) + kb / 16 + j] : (int16_t)0;
             if (j < 8) Xd[t][j] = t0 + t < n ? xd[(uint64_t)(t0 + t) * (C / 32) + kb / 32 + j] : 0.0f;
         }
         for (uint32_t i = tid; i < TC_M * 32; i += 128) {
@@ -117,14 +119,14 @@ template <int T> __global__ void __launch_bounds__(128) k_tc(dmat W, const int8_
             const uint32_t a0 = *(const uint32_t *)&Ws[ra][kc], a1 = *(const uint32_t *)&Ws[rb][kc];
             const float wa0 = Wa[ra][ks], wa1 = Wa[rb][ks], wm0 = Wm[ra][ks], wm1 = Wm[rb][ks];
 #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
+            for (int nt = 0; nt < TC_NT; nt++) {
                 const uint32_t b0 = *(const uint32_t *)&Xs[nt * 8 + g][kc];
                 int c[4] = { 0, 0, 0, 0 };
                 mma_s8(c, a0, a1, b0);
 #pragma unroll
                 for (int j = 0; j < 2; j++) {
                     const uint32_t tt = nt * 8 + qd * 2 + j;
-                    const float d = Xd[tt][ks >> 1], sm = Xm[tt][ks];
+                    const float d = Xd[tt][ks >> 1], sm = (float)Xm[tt][ks];
                     acc[nt][j] += d * (wa0 * (float)c[j] - wm0 * sm);
                     acc[nt][2 + j] += d * (wa1 * (float)c[2 + j] - wm1 * sm);
                 }
@@ -134,7 +136,7 @@ template <int T> __global__ void __launch_bounds__(128) k_tc(dmat W, const int8_
     }
     const uint32_t ra = r0 + warp * 16 + g;
 #pragma unroll
-    for (int nt = 0; nt < 4; nt++)
+    for (int nt = 0; nt < TC_NT; nt++)
 #pragma unroll
         for (int j = 0; j < 2; j++) {
             const uint32_t tt = t0 + nt * 8 + qd * 2 + j;
@@ -704,7 +706,9 @@ static void bb_hc_mix(q4e_gpu *g, const bbacts &h, uint32_t n, const float *norm
     k_bb_hc_mixed<<<dim3((E + 255) / 256, n), 256, 0, s>>>(h.gate, h.xn, h.sHD, h.lo, h.sLO, h.mixed, h.sE, inj, E, hc, c->hc_rank);
 }
 
-static void bb_pre(q4e_gpu *g, const bbacts &h, uint32_t n, uint32_t il, q4e_xchgBB *xc, const float *ple_src) {
+/* sp: for the streamed prefill (gpu_sp.cuh): the routing goes to h.ids/h.wts only, no CPU request, no cached experts
+ * (the routed experts of the whole block run later, grouped). */
+static void bb_pre(q4e_gpu *g, const bbacts &h, uint32_t n, uint32_t il, q4e_xchgBB *xc, const float *ple_src, int sp = 0) {
     const q4e_config *c = &g->c;
     const dlayer *d = &g->L[il];
     const uint32_t E = c->n_embd, hc = c->n_hc, HD = E * hc, K = c->n_expert_used, F = c->n_ff_exp;
@@ -750,10 +754,12 @@ static void bb_pre(q4e_gpu *g, const bbacts &h, uint32_t n, uint32_t il, q4e_xch
     k_bb_hc_combine<<<dim3((E * hc + 255) / 256, n), 256, 0, s>>>(h.R, h.sHD, h.blk, h.sE, h.inj_a, E, hc);
     bb_hc_mix(g, h, n, d->hc_ffn_norm, d->hc_ffn_down, d->hc_ffn_up, h.inj_f);
     bb_gemm(g, d->router, h.mixed, h.sE, h.rl, h.sRL, n);
-    const int cached = g->nslots && il < c->n_trunk;
+    const int cached = !sp && g->nslots && il < c->n_trunk;
     k_bb_route<<<n, 32, 0, s>>>(h.rl, h.sRL, c->n_expert, K, h.ids, h.wts, cached ? g->elut + il * c->n_expert : NULL, h.gslot, xc);
-    k_bb_publish<<<n, 256, 0, s>>>(h.mixed, h.sE, xc, E);
-    k_bb_req<<<1, 1, 0, s>>>(xc, g->bb->seqd);
+    if (!sp) {
+        k_bb_publish<<<n, 256, 0, s>>>(h.mixed, h.sE, xc, E);
+        k_bb_req<<<1, 1, 0, s>>>(xc, g->bb->seqd);
+    }
     /* shared expert and the cached routed experts run while the CPU works */
     bb_gemm(g, d->sh_gate, h.mixed, h.sE, h.sh_g, h.sFS, n);
     bb_gemm(g, d->sh_up, h.mixed, h.sE, h.sh_u, h.sFS, n);

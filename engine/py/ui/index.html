@@ -244,6 +244,12 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
 #qbtn .i { width: 16px; height: 16px; }
 .user .steer { display: block; font-size: 11.5px; color: var(--text3); text-align: right; margin: 0 6px 3px; }
 #queue .q.st .i { color: var(--red); }
+#jobs { border-bottom: 1px solid var(--line); padding: 6px 10px; }
+#jobs .q { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 6px; border-radius: 7px; font-size: 13px; color: var(--text2); }
+#jobs .q:hover { background: var(--hover); }
+#jobs .q .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono, monospace); font-size: 12px; }
+#jobs .q .s { color: var(--text3); font-size: 12px; white-space: nowrap; }
+#jobs .q .ib { width: 24px; height: 24px; }
 #send:disabled { background: #252529; color: var(--text3); box-shadow: none; cursor: default; }
 #send .i { width: 17px; height: 17px; stroke-width: 2.1; }
 #foot { max-width: 760px; margin: 7px auto 0; text-align: center; font-size: 12px; color: var(--text3); min-height: 18px; }
@@ -402,6 +408,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
     <div id="dock">
       <div id="slash" hidden></div>
       <div id="card">
+        <div id="jobs" hidden></div>
         <div id="queue" hidden></div>
         <div id="rec" hidden></div>
         <textarea id="input" rows="1" placeholder="Scrivi un messaggio"></textarea>
@@ -742,7 +749,7 @@ function onEvent(d, replay) {
       card.querySelector(".role").textContent = team ? "Squadra" : d.role + (d.readonly ? " (sola lettura)" : "");
       card.querySelector(".task").textContent = d.task;
       card.querySelector(".shead").onclick = (e) => { e.stopPropagation(); card.classList.toggle("open"); };
-      const tc = Object.values(parent.tools).pop();
+      const tc = (d.call && parent.tools[d.call]) || Object.values(parent.tools).pop();
       if (tc && ["spawn_agent", "start_team", "goal_done"].includes(tc.querySelector(".name").textContent)) tc.after(card); else add(parent, card);
       const sv = newView(card.querySelector(".sbody")); sv.card = card; sv.role = team ? "coordinatore" : d.role; sv.parentKey = pk; views[d.agent] = sv;
       const p = el("div", "taskfull"); p.textContent = d.task; sv.box.append(p);
@@ -767,7 +774,8 @@ function onEvent(d, replay) {
       for (const o of v.box.querySelectorAll(":scope > .stats.last")) o.classList.remove("last");
       add(v, el("div", "stats last", esc(parts.join(" · "))));
       if (!d.agent) setCtx(d.ctx_used, d.ctx);
-      closeText(v);
+      // cut by the token limit: the continuation goes on in the same block (an open ``` must stay open)
+      if (d.finish !== "length") closeText(v); else paintView(v);
       break;
     }
     case "notice": add(v, el("div", "notice", esc(d.text))); break;
@@ -853,6 +861,10 @@ async function loadSessions() {
   let sessions;
   try { ({ sessions } = await (await fetch("/api/sessions")).json()); } catch (e) { return; }
   st.sessions = sessions;
+  const me = st.session && sessions.find((s) => s.id === st.session.id);
+  renderJobs(me ? me.jobs || [] : []);
+  // a turn started on the server (a background command ended, the queue went on): follow it
+  if (me && me.state && me.state !== "idle" && !st.running && !st.es) { openSession(me.id); return; }
   const mine = sessions.filter((s) => (s.env || "default") === st.env);
   const sig = JSON.stringify([new Date().toDateString(), st.env, st.session && st.session.id,
                               mine.map((s) => [s.id, s.title, s.updated, s.state, s.goal, s.pending])]);
@@ -1198,6 +1210,25 @@ async function send(queue) {
   if (!(await sendText(text, st.running ? (queue === true ? "queue" : "steer") : null))) { $("input").value = text; autosize(); }
   updateSend();
 }
+let jobsSig = "";
+function renderJobs(jobs) {
+  const sig = JSON.stringify(jobs.map((j) => [j.id, j.status]));
+  if (sig === jobsSig) return;
+  jobsSig = sig;
+  const box = $("jobs"); box.hidden = !jobs.length; box.innerHTML = "";
+  for (const j of jobs) {
+    const r = el("div", "q", icon("term", "sm") + '<span class="t"></span><span class="s"></span><button class="ib" title="Ferma il comando">' + icon("x", "sm") + "</button>");
+    r.querySelector(".t").textContent = j.id + "  " + j.command; r.title = j.command;
+    r.querySelector(".s").textContent = "in background da " + fmtDur((Date.now() / 1000) - j.started);
+    r.querySelector("button").onclick = async () => {
+      if (!confirm("Fermare il comando " + j.id + "?")) return;
+      try { await post("/api/job_stop", { session: st.session.id, id: j.id }); } catch (e) { toast("Non fermato: " + e.message, 5000); }
+      loadSessions();
+    };
+    box.appendChild(r);
+  }
+}
+function fmtDur(s) { s = Math.max(0, Math.floor(s)); return s >= 3600 ? Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min" : s >= 60 ? Math.floor(s / 60) + " min" : s + " s"; }
 function renderQueue() {
   const box = $("queue"), q = st.session ? st.queued : [], g = st.session && st.running ? st.steering : [];
   box.hidden = !q.length && !g.length; box.innerHTML = "";
@@ -1212,6 +1243,10 @@ function renderQueue() {
   if (paused) { const b = el("button", "btn flat", icon("play", "sm") + "Invia ora"); b.style.height = "26px"; b.onclick = () => sendQueuedNow(q[0]); h.appendChild(b); }
   box.appendChild(h);
   for (const m of q) {
+    if (m.auto) {                // a turn the harness queued: a background command ended
+      const r = el("div", "q", icon("term", "sm") + '<span class="t"></span>');
+      r.querySelector(".t").textContent = m.auto; box.appendChild(r); continue;
+    }
     const r = el("div", "q", icon("queue", "sm") + '<span class="t"></span><button class="ib" title="Modifica">' + icon("edit", "sm") + '</button><button class="ib" title="Togli dalla coda">' + icon("x", "sm") + "</button>");
     r.querySelector(".t").textContent = m.text; r.title = m.text;
     const [ed, rm] = r.querySelectorAll("button");
