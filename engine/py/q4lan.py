@@ -103,6 +103,21 @@ def local_ips():
     return sorted(out, key=lambda ip: (not ip.startswith("192.168."), ip))
 
 
+def extra_hosts():
+    """Other names and addresses the LAN port is reached at, from PADDOCK_LAN_HOSTS (comma separated): for
+    example those of a Tailscale network that forwards the port (tailscale serve --tcp). Returns (names, ips)."""
+    names, ips = [], []
+    for h in (os.environ.get("PADDOCK_LAN_HOSTS") or "").split(","):
+        h = h.strip()
+        if not h:
+            continue
+        try:
+            ips.append(str(ipaddress.ip_address(h)))
+        except ValueError:
+            names.append(h.lower())
+    return names, ips
+
+
 class Lan:
     def __init__(self, folder=DEFAULT_DIR):
         self.dir = folder
@@ -176,14 +191,16 @@ class Lan:
         """server.pem for the PC's current addresses and names; made again when they change or it nears its end."""
         cp, kp = os.path.join(self.dir, "server.pem"), os.path.join(self.dir, "server.key")
         host = socket.gethostname()
-        names = sorted({host, host.lower() + ".local", "localhost"})
-        ips = sorted(set(local_ips()) | {"127.0.0.1"})
+        xn, xi = extra_hosts()
+        names = sorted({host, host.lower() + ".local", "localhost"} | set(xn))
+        ips = sorted(set(local_ips()) | {"127.0.0.1"} | set(xi))
         if os.path.exists(cp) and os.path.exists(kp):
             with open(cp, "rb") as f:
                 cert = x509.load_pem_x509_certificate(f.read())
             san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
             have = sorted(str(i) for i in san.get_values_for_type(x509.IPAddress))
-            if have == ips and cert.not_valid_after_utc - _now() > datetime.timedelta(days=30):
+            hn = sorted(san.get_values_for_type(x509.DNSName))
+            if have == ips and hn == names and cert.not_valid_after_utc - _now() > datetime.timedelta(days=30):
                 return cp, kp
         ca_cert, ca_key = self.ca()
         key = _key()
@@ -304,7 +321,8 @@ class Lan:
             self._save()
             port = self.conf["port"]
         ip = route_ip()
-        return code, ["https://%s:%d/pair#%s" % (a, port, code) for a in ([ip] if ip else local_ips())]
+        xn, _ = extra_hosts()
+        return code, ["https://%s:%d/pair#%s" % (a, port, code) for a in ([ip] if ip else local_ips()) + xn]
 
     def pair(self, code, spki_b64):
         """Uses a pairing code: stores the device's public key. Returns the new device, or None."""
@@ -379,7 +397,7 @@ class Lan:
             self._load()
             port = self.conf["port"]
             ip = route_ip()               # the Wi-Fi or cable address, not those of WSL or virtual machines
-            ips = [ip] if ip else local_ips()
+            ips = ([ip] if ip else local_ips()) + extra_hosts()[0]
             return {"enabled": bool(self.conf["enabled"]), "running": self.httpd is not None, "port": port,
                     "error": self.error, "addresses": ["https://%s:%d/" % (a, port) for a in ips],
                     "devices": [{k: d.get(k) for k in ("id", "name", "created", "last_seen", "expires", "type")}

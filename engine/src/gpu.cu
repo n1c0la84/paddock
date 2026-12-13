@@ -865,17 +865,26 @@ __global__ void __launch_bounds__(1024) k_select(const float *score, const dtok 
 }
 
 #define ATT_MAX 2304
-/* One block (256 threads = D) per query head over the selected tokens. */
+#define ATT_SPLIT 4               /* blocks per head (gridDim.y), each on its share of the selected tokens */
+#define ATT_HMAX 64
+__device__ float g_attn_part[ATT_HMAX * ATT_SPLIT * 258];
+__device__ unsigned g_attn_cnt[ATT_HMAX];
+/* Block (h, c): 256 threads = D, the c-th share of head h's selected tokens: scores one warp per token, then the
+ * weighted sum of V with each warp on its own tokens (16-byte loads of 8 dimensions per lane). The share's
+ * max, sum and unnormalized output go to g_attn_part; the last block of the head to finish merges them
+ * (flash-decoding). */
 __global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate, const __half *kc, const __half *vc,
                                               const int32_t *sel, const int32_t *n_sel_p, float *o, uint32_t H, uint32_t Hkv, uint32_t D) {
-    __shared__ float p[ATT_MAX], sh[32], qsh[256];
-    const uint32_t h = blockIdx.x, kvh = h / (H / Hkv), tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-    const int n_sel = *n_sel_p;
+    __shared__ float p[ATT_MAX / ATT_SPLIT + 32], sh[32], qsh[256], red[8][256];
+    __shared__ bool last;
+    const uint32_t h = blockIdx.x, kvh = h / (H / Hkv), tid = threadIdx.x, lane = tid & 31, w = tid >> 5, S = gridDim.y;
+    const int n_sel = *n_sel_p, len = (n_sel + (int)S - 1) / (int)S, b0 = (int)blockIdx.y * len;
+    const int n = max(0, min(len, n_sel - b0));
     const float scale = rsqrtf((float)D);
     qsh[tid] = q[h * D + tid];
     __syncthreads();
-    for (int i = w; i < n_sel; i += 8) {
-        const uint4 raw = *(const uint4 *)(kc + ((uint64_t)sel[i] * Hkv + kvh) * D + lane * 8);
+    for (int i = w; i < n; i += 8) {
+        const uint4 raw = *(const uint4 *)(kc + ((uint64_t)sel[b0 + i] * Hkv + kvh) * D + lane * 8);
         const __half2 *kt = (const __half2 *)&raw;
         float acc = 0.0f;
 #pragma unroll
@@ -885,14 +894,49 @@ __global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate,
     }
     __syncthreads();
     float mx = -INFINITY;
-    for (int i = tid; i < n_sel; i += 256) mx = fmaxf(mx, p[i]);
+    for (int i = tid; i < n; i += 256) mx = fmaxf(mx, p[i]);
     mx = block_max<256>(mx, sh);
     float sum = 0.0f;
-    for (int i = tid; i < n_sel; i += 256) { const float e = expf(p[i] - mx); p[i] = e; sum += e; }
+    for (int i = tid; i < n; i += 256) { const float e = expf(p[i] - mx); p[i] = e; sum += e; }
     sum = block_sum<256>(sum, sh);
+    float a8[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int i = w; i < n; i += 8) {
+        const float pi = p[i];
+        const uint4 raw = *(const uint4 *)(vc + ((uint64_t)sel[b0 + i] * Hkv + kvh) * D + lane * 8);
+        const __half2 *vt = (const __half2 *)&raw;
+#pragma unroll
+        for (int k = 0; k < 4; k++) { const float2 f = __half22float2(vt[k]); a8[2 * k] += pi * f.x; a8[2 * k + 1] += pi * f.y; }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++) red[w][lane * 8 + k] = a8[k];
+    __syncthreads();
     float acc = 0.0f;
-    for (int i = 0; i < n_sel; i++) acc += p[i] * __half2float(vc[((uint64_t)sel[i] * Hkv + kvh) * D + tid]);
-    o[h * D + tid] = acc / sum * sigm(gate[h * D + tid]);
+#pragma unroll
+    for (int k = 0; k < 8; k++) acc += red[k][tid];
+    if (S == 1) { o[h * D + tid] = sum > 0.0f ? acc / sum * sigm(gate[h * D + tid]) : 0.0f; return; }
+    float *part = g_attn_part + ((size_t)h * S + blockIdx.y) * 258;
+    part[tid] = acc;
+    if (tid == 0) { part[256] = mx; part[257] = sum; }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&g_attn_cnt[h], 1u) == S - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const float *ph = g_attn_part + (size_t)h * S * 258;
+    float M = -INFINITY;
+    for (uint32_t c = 0; c < S; c++) M = fmaxf(M, ((volatile const float *)ph)[c * 258 + 256]);
+    float tot = 0.0f, out = 0.0f;
+    for (uint32_t c = 0; c < S; c++) {
+        const volatile float *pc = ph + c * 258;
+        const float sc = pc[257];
+        if (sc <= 0.0f) continue;
+        const float f = expf(pc[256] - M);
+        tot += sc * f;
+        out += pc[tid] * f;
+    }
+    o[h * D + tid] = tot > 0.0f ? out / tot * sigm(gate[h * D + tid]) : 0.0f;
+    if (tid == 0) g_attn_cnt[h] = 0;
 }
 
 /* ---- MoE (router + shared expert) ---- */
@@ -1437,6 +1481,7 @@ extern "C" q4e_gpu *q4e_gpu_new(const q4e_model *m, uint32_t cap) {
     const uint32_t E = c->n_embd, hc = c->n_hc, HD = E * hc;
     if (E > 4096 || c->head_dim != 256 || c->lin_head_dim != 128 || c->idx_head_dim != 128) { fprintf(stderr, "q4e cuda: unexpected dims\n"); exit(1); }
     if (c->idx_top_k + 4 * c->idx_ratio > ATT_MAX) { fprintf(stderr, "q4e cuda: ATT_MAX too small\n"); exit(1); }
+    if (c->n_head > ATT_HMAX || c->head_dim != 256) { fprintf(stderr, "q4e cuda: k_attn needs <= %d heads of 256\n", ATT_HMAX); exit(1); }
     {   /* the token embeddings stay in host memory (pinned, mapped): one row is read per token */
         const q4e_mat *w = &m->token_embd;
         const size_t nb = (size_t)w->nrows * w->row_bytes;
@@ -1723,7 +1768,7 @@ static void enq_attention(q4e_gpu *g, const dlayer *d) {
     const uint32_t kb = c->idx_top_k / c->idx_ratio, maxb = g->cap / c->idx_ratio + 1;
     k_idx_score<<<(maxb * 32 + 255) / 256, 256, 0, g->st>>>(g->qi, d->bk, g->tok, g->score, c->idx_heads, c->idx_ratio, kb);
     k_select<<<1, 1024, 0, g->st>>>(g->score, g->tok, g->sel, g->n_sel, c->idx_ratio, kb);
-    k_attn<<<H, 256, 0, g->st>>>(g->q, g->agate, d->kc, d->vc, g->sel, g->n_sel, g->o, H, Hkv, D);
+    k_attn<<<dim3(H, ATT_SPLIT), 256, 0, g->st>>>(g->q, g->agate, d->kc, d->vc, g->sel, g->n_sel, g->o, H, Hkv, D);
     mv(g->st, d->attn_out, g->o, g->blk);
 }
 
@@ -2152,7 +2197,7 @@ static void enq_pre_B(q4e_gpu **V, uint32_t nb, uint32_t il, q4e_xchgB *xc, cons
                                                             c->idx_heads, c->idx_head_dim, c->idx_ratio, c->n_rot / 2, c->rms_eps);
             k_idx_score<<<(maxb * 32 + 255) / 256, 256, 0, g->st>>>(v->qi, d->bk, v->tok, v->score, c->idx_heads, c->idx_ratio, kb);
             k_select<<<1, 1024, 0, g->st>>>(v->score, v->tok, v->sel, v->n_sel, c->idx_ratio, kb);
-            k_attn<<<H, 256, 0, g->st>>>(v->q, v->agate, d->kc, d->vc, v->sel, v->n_sel, v->o, H, Hkv, D);
+            k_attn<<<dim3(H, ATT_SPLIT), 256, 0, g->st>>>(v->q, v->agate, d->kc, d->vc, v->sel, v->n_sel, v->o, H, Hkv, D);
         }
         MVB(d->attn_out, o, blk);
     }
@@ -2664,7 +2709,7 @@ static void enq_pre_P(q4e_gpu **V, uint32_t nb, uint32_t il, q4e_xchgB *xc, cons
                                                             c->idx_heads, c->idx_head_dim, c->idx_ratio, c->n_rot / 2, c->rms_eps);
             k_idx_score<<<(maxb * 32 + 255) / 256, 256, 0, g->st>>>(v->qi, dv->bk, v->tok, v->score, c->idx_heads, c->idx_ratio, kb);
             k_select<<<1, 1024, 0, g->st>>>(v->score, v->tok, v->sel, v->n_sel, c->idx_ratio, kb);
-            k_attn<<<H, 256, 0, g->st>>>(v->q, v->agate, dv->kc, dv->vc, v->sel, v->n_sel, v->o, H, Hkv, D);
+            k_attn<<<dim3(H, ATT_SPLIT), 256, 0, g->st>>>(v->q, v->agate, dv->kc, dv->vc, v->sel, v->n_sel, v->o, H, Hkv, D);
         }
         MVP(d->attn_out, o, blk);
     }

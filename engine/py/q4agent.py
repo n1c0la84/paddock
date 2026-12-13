@@ -25,7 +25,9 @@ import q4jobs, q4mcp, q4par, q4sched, q4skills, q4wintools
 
 _TL = threading.local()       # per thread: the id of the tool call running in it
 
-MAX_STEPS = 30            # tool rounds per user message (lead / single agent)
+# tool rounds per user message (lead / single agent): no limit by default (the failure notes and the checkpoints
+# every CHECK_EVERY steps still watch the course); Q4_MAX_STEPS=N puts one back
+MAX_STEPS = int(os.environ.get("Q4_MAX_STEPS", "0") or 0) or 10 ** 9
 MAX_SUB_STEPS = 20        # tool rounds of one subagent task
 MAX_TOOL_OUT = 16000      # characters of one tool result sent back to the model
 MAX_REPORT = 8000         # characters of a subagent's report returned to its parent
