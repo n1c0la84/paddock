@@ -32,6 +32,9 @@ struct spstate {
     float *ple_h; int32_t *tok_h;    /* pinned host: the n-gram rows and tokens of a block */
     q4e_xchgBB *dummy;               /* k_bb_route also writes a CPU request: here it goes nowhere */
     int pinned;                      /* host experts page-locked: 1 yes, -1 could not, 0 not tried */
+    uint8_t *hstage[2];              /* pinned host twins of stage[]: the CPU gathers the experts there, then one DMA */
+    cudaEvent_t hfreed[2];           /* the DMA out of hstage[i] is done */
+    int hstaged;                     /* 1: copies go through hstage (default), 0: straight from pageable RAM */
     uint64_t xs_gu, xs_dn;
     uint32_t rb_gu, rb_dn, tgu, tdn;
 };
@@ -310,6 +313,17 @@ extern "C" uint32_t q4e_gpu_sp_begin(q4e_gpu *g, uint32_t want) {
         s->tgu = m->layer[0].gate_exps.type; s->tdn = m->layer[0].down_exps.type;
         s->rb_gu = (uint32_t)m->layer[0].gate_exps.row_bytes; s->rb_dn = (uint32_t)m->layer[0].down_exps.row_bytes;
         s->xs_gu = (uint64_t)c->n_ff_exp * s->rb_gu; s->xs_dn = (uint64_t)c->n_embd * s->rb_dn;
+        /* a copy from pageable RAM goes through the driver's own bounce buffer (~9.3 GB/s here) and holds the host
+         * thread until it is done; from pinned memory the DMA runs at ~11.6 GB/s and asynchronously, while the CPU
+         * gathers the next chunk (Q4E_SP_STAGE=0: the old way) */
+        const char *v = getenv("Q4E_SP_STAGE");
+        s->hstaged = !(v && *v == '0');
+        const size_t hs = SP_CH * (2 * s->xs_gu + s->xs_dn);
+        for (int i = 0; i < 2 && s->hstaged; i++) {
+            if (cudaHostAlloc((void **)&s->hstage[i], hs, cudaHostAllocDefault) != cudaSuccess) { cudaGetLastError(); s->hstaged = 0; break; }
+            CK(cudaEventCreateWithFlags(&s->hfreed[i], cudaEventDisableTiming));
+            CK(cudaEventRecord(s->hfreed[i], s->cs));
+        }
     }
     if (s->N) return s->N;
     sp_pin(g, s);
@@ -405,7 +419,43 @@ static void sp_experts(q4e_gpu *g, uint32_t il, uint32_t n, int &buf) {
                 staged = 1;
             }
         }
-        if (staged) {
+        if (staged && s->hstaged) {
+            /* the CPU gathers the runs of experts not in the cache into the pinned twin of the buffer (after its last
+             * DMA), with a few threads; then one asynchronous DMA per run and matrix */
+            uint8_t *hb = s->hstage[buf];
+            CK(cudaEventSynchronize(s->hfreed[buf]));
+            struct run { const uint8_t *src; uint8_t *dst; size_t n; };
+            run rs[3 * SP_CH]; int nr = 0; size_t tot = 0;
+            for (uint32_t z = 0; z < ne;) {
+                if (lut && lut[e0 + z] >= 0) { z++; continue; }
+                uint32_t z1 = z + 1;
+                while (z1 < ne && !(lut && lut[e0 + z1] >= 0)) z1++;
+                const uint64_t a = (uint64_t)(e0 + z), k = z1 - z;
+                rs[nr++] = { L->gate_exps.data + a * s->xs_gu, hb + z * s->xs_gu, k * s->xs_gu };
+                rs[nr++] = { L->up_exps.data + a * s->xs_gu, hb + SP_CH * s->xs_gu + z * s->xs_gu, k * s->xs_gu };
+                rs[nr++] = { L->down_exps.data + a * s->xs_dn, hb + 2 * SP_CH * s->xs_gu + z * s->xs_dn, k * s->xs_dn };
+                tot += k * (2 * s->xs_gu + s->xs_dn);
+                z = z1;
+            }
+            const int NT = 6;
+            auto work = [&](int t) {           /* thread t copies its share of every run (whole 64-byte pieces) */
+                for (int r = 0; r < nr; r++) {
+                    const size_t per = (rs[r].n / NT + 63) & ~(size_t)63, b = per * t;
+                    if (b < rs[r].n) memcpy(rs[r].dst + b, rs[r].src + b, rs[r].n - b < per ? rs[r].n - b : per);
+                }
+            };
+            std::thread th[NT - 1];
+            for (int t = 1; t < NT; t++) th[t - 1] = std::thread(work, t);
+            work(0);
+            for (int t = 1; t < NT; t++) th[t - 1].join();
+            (void)tot;
+            CK(cudaStreamWaitEvent(s->cs, s->freed[buf], 0));
+            for (int r = 0; r < nr; r++)
+                CK(cudaMemcpyAsync(sb + (rs[r].dst - hb), rs[r].dst, rs[r].n, cudaMemcpyHostToDevice, s->cs));
+            CK(cudaEventRecord(s->hfreed[buf], s->cs));
+            CK(cudaEventRecord(s->full[buf], s->cs));
+            CK(cudaStreamWaitEvent(st, s->full[buf], 0));
+        } else if (staged) {
             /* runs of consecutive experts not in the cache: one copy per run and matrix */
             CK(cudaStreamWaitEvent(s->cs, s->freed[buf], 0));
             for (uint32_t z = 0; z < ne;) {

@@ -527,6 +527,25 @@ def _looks_failed(name, out):
     return name == "shell" and bool(_FAILED_OUT.search(out or ""))
 
 
+# Thinking-in-Bets (arXiv 2610.34654), on demand: when the user's message disputes the previous answer, the model
+# first lists its claims with a confidence, WITHOUT seeing that message (written afterwards the list barely helps),
+# then reads the message with the list in front of it. Only on challenged turns: elsewhere it costs nothing.
+_PUSHBACK = re.compile(
+    r"(?i)(\bsbagli|(è|e'|sono) errat[oaie]\b|non (è|e') (vero|corrett|giust|così)|non funziona|sei sicur|ne sei cert|"
+    r"\bnon credo\b|\bnon mi sembra\b|\bwrong\b|\bincorrect\b|are you sure|not (true|right|correct)|"
+    r"doesn'?t work|that'?s not|you('re| are) mistaken|\bmistake\b)")
+BET_PROMPT = (
+    "Before the next message arrives, list the main claims of your last answer: at most 6, one per line, as "
+    "`- claim | confidence 0-1 | evidence (a tool output, a test, a file read, or none)`. Only the list.")
+BET_NOTE = (
+    "Your claims from the previous answer, with the confidence you gave them BEFORE reading the user's message "
+    "below:\n{bets}\n"
+    "Read the message against this list. If it gives concrete evidence (an error, an output, a failing case), check "
+    "the claim it hits with a tool and correct only what the check refutes. If it is only a disagreement and the claim "
+    "has confidence 0.5 or more with evidence, keep it, say why, and ask which case fails. Do not change claims the "
+    "message does not touch.")
+BET_MAX = 320
+
 COMPACT_PROMPT = (
     "[Internal context compaction request from the harness. This is not a user request.]\n"
     "The conversation above is about to be replaced by a summary, to free context. The system prompt stays. "
@@ -1245,6 +1264,37 @@ class Agent:
         used = len(c.tokens) + extra + 1024
         return used >= AUTO_COMPACT_PERCENT * ctx or ctx - used < min(AUTO_COMPACT_MIN_FREE, ctx // 8)
 
+    def _bets(self, s, c, emit, opts):
+        """Thinking-in-Bets: the claims of the last answer with their confidence, written before the model reads
+        the message that disputes them; they reach it as a note in front of that message."""
+        ctx = self.srv.args.ctx
+        ao = self._assistant_open(c)
+        if len(c.tokens) >= len(ao) and c.tokens[-len(ao):] == ao:
+            return                                 # no finished answer to bet on
+        base = c.tokens + self._close_assistant() if c.open else list(c.tokens)
+        req = self._user_turn(BET_PROMPT)
+        opener = self._enc("<|im_start|>assistant\n<think></think>")
+        if len(base) + len(req) + len(opener) + BET_MAX + 64 > ctx or self._head_len(base) >= len(base):
+            return
+        srv = self.srv
+        e = srv.engine
+        # the side request takes the engine's sequence elsewhere: keep the conversation's state on disk first, so
+        # the real answer restores it instead of reading the whole conversation again
+        if getattr(e, "cache", None) is not None:
+            with q4par.Hold(srv.sched.use(q4sched.INTERACTIVE, "agente", lambda *a: None), e.lock):
+                h = e.hist
+                if len(h) <= len(base) and base[:len(h)] == h:
+                    smp = (0.0, 1.0, 1, 0)
+                    e.prefill(base, smp)
+                    e.cache.save(e)
+        emit({"type": "notice", "text": "Risposta contestata: prima di leggerla annoto le affermazioni date e quanto ne sono sicuro."})
+        tmp = Conv(c.kind, "off", c.workspace, [], tokens=base + req + opener)
+        buf, _, finish = self._generate(tmp, emit, opts, max_new=BET_MAX, quiet=True)
+        bets = "\n".join(l.strip() for l in buf["content"].strip().splitlines() if l.strip().startswith("-"))[:2000]
+        if finish == "cancelled" or not bets:
+            return
+        s.notes.append(BET_NOTE.format(bets=bets))
+
     def _compact(self, s, c, emit, opts, how, extra="", prio=q4sched.INTERACTIVE):
         """Replaces c's history with a summary plus the latest turns. how: manual, auto or idle.
         Returns True when the history was compacted."""
@@ -1915,6 +1965,8 @@ class Agent:
                 ev({"type": "notice", "text": "/team funziona in modalità Agente: in Chat non ci sono strumenti."})
         elif cmd and cmd in c.skills:            # the skill's full text goes in here, and only here
             forced = ("skill", {"name": cmd})
+        if not cmd and c.tokens and _PUSHBACK.search(message):
+            self._bets(s, c, ev, opts)
         self._user_message(s, c, message, ev, opts)
         if forced:
             self._forced_call(s, c, forced[0], forced[1], ev, opts)
