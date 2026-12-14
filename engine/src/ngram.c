@@ -195,11 +195,24 @@ void q4e_ngram_fetch(q4e_ngram *n, const uint64_t *rows, float *emb) {
         n->st.read_s += now_s() - t0;
     }
 #endif
-    for (uint32_t h = 0; h < H; h++) {
-        q4e_dequant_row(n->m->ngram.type, src[h], emb + (size_t)h * D, D);
-        if (n->ncache && src[h] != NULL) {
+    /* every head first, then the cache: a row read from the file may take the slot of a row another head of this
+     * same token found in the cache; filling it in the same loop overwrote that slot before the other head read
+     * it (a wrong embedding), and the slot then kept the key of one row with the data of another */
+    for (uint32_t h = 0; h < H; h++) q4e_dequant_row(n->m->ngram.type, src[h], emb + (size_t)h * D, D);
+    if (n->ncache) {
+        static int dbg = -1;
+        if (dbg < 0) { const char *v = getenv("Q4E_NGRAM_DEBUG"); dbg = v && *v == '1'; }
+        for (uint32_t h = 0; h < H; h++) {
+            const uint8_t *cd = n->cdata;
+            if (src[h] >= cd && src[h] < cd + n->ncache * n->row_bytes) continue;     /* a hit: already there */
             const uint64_t s = slot_of(n, rows[h]);
-            if (n->ckey[s] != rows[h] + 1) { memcpy(n->cdata + s * n->row_bytes, src[h], n->row_bytes); n->ckey[s] = rows[h] + 1; }
+            if (dbg && n->ckey[s] && n->ckey[s] != rows[h] + 1)
+                for (uint32_t h2 = 0; h2 < H; h2++)
+                    if (src[h2] == cd + s * n->row_bytes)
+                        fprintf(stderr, "ngram: slot %llu of a hit (row %llu) taken by row %llu in the same token\n",
+                                (unsigned long long)s, (unsigned long long)rows[h2], (unsigned long long)rows[h]);
+            memcpy(n->cdata + s * n->row_bytes, src[h], n->row_bytes);
+            n->ckey[s] = rows[h] + 1;
         }
     }
 }

@@ -1,0 +1,423 @@
+      int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s, m;
+            scale_min_k4(is + 0, sc, &s, &m);
+            const float d1 = d * s, m1 = dmin * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = dmin * m;
+            for (int l = 0; l < 32; l++) *y++ = d1 * (float)(q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; l++) *y++ = d2 * (float)(q[l] >> 4) - m2;
+            q += 32;
+            is += 2;
+        }
+    }
+}
+
+/* block_q5_K: d, dmin (f16), scales[12], qh[32], qs[128] = 176 bytes */
+static void deq_q5_k(const uint8_t *p, float *y, uint64_t n) {
+    for (uint64_t b = 0; b < n / 256; b++, p += 176) {
+        const float d = q4e_f16_to_f32(q4e_rd16(p)), dmin = q4e_f16_to_f32(q4e_rd16(p + 2));
+        const uint8_t *sc = p + 4, *qh = p + 16, *ql = p + 48;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s, m;
+            scale_min_k4(is + 0, sc, &s, &m);
+            const float d1 = d * s, m1 = dmin * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = dmin * m;
+            for (int l = 0; l < 32; l++) *y++ = d1 * (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; l++) *y++ = d2 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+/* block_q6_K: ql[128], qh[64], scales[16] (int8), d (f16) = 210 bytes */
+static void deq_q6_k(const uint8_t *p, float *y, uint64_t n) {
+    for (uint64_t b = 0; b < n / 256; b++, p += 210) {
+        const float d = q4e_f16_to_f32(q4e_rd16(p + 208));
+        const uint8_t *ql = p, *qh = p + 128;
+        const int8_t *sc = (const int8_t *)(p + 192);
+        for (int h = 0; h < 256; h += 128) {
+            for (int l = 0; l < 32; l++) {
+                const int is = l / 16;
+                const int q1 = (int)((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = (int)((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l + 0] = d * sc[is + 0] * q1;
+                y[l + 32] = d * sc[is + 2] * q2;
+                y[l + 64] = d * sc[is + 4] * q3;
+                y[l + 96] = d * sc[is + 6] * q4;
+            }
+            y += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+/* block_iq4_xs: d (f16), scales_h (u16), scales_l[4], qs[128] = 136 bytes */
+static void deq_iq4_xs(const uint8_t *p, float *y, uint64_t n) {
+    for (uint64_t b = 0; b < n / 256; b++, p += 136) {
+        const float d = q4e_f16_to_f32(q4e_rd16(p));
+        const uint16_t sh = q4e_rd16(p + 2);
+        const uint8_t *sl = p + 4, *qs = p + 8;
+        for (int ib = 0; ib < 8; ib++) {
+            const int ls = ((sl[ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+            const float dl = d * (float)(ls - 32);
+            for (int j = 0; j < 16; j++) {
+                y[j] = dl * (float)kvalues_iq4nl[qs[j] & 0xF];
+                y[j + 16] = dl * (float)kvalues_iq4nl[qs[j] >> 4];
+            }
+            y += 32;
+            qs += 16;
+        }
+    }
+}
+
+void q4e_dequant_row(uint32_t type, const uint8_t *src, float *dst, uint64_t n) {
+    switch (type) {
+    case GG_F32: memcpy(dst, src, (size_t)n * 4); break;
+    case GG_F16: for (uint64_t i = 0; i < n; i++) dst[i] = q4e_f16_to_f32(q4e_rd16(src + 2 * i)); break;
+    case GG_BF16: for (uint64_t i = 0; i < n; i++) dst[i] = q4e_bf16_to_f32(q4e_rd16(src + 2 * i)); break;
+    case GG_Q8_0: deq_q8_0(src, dst, n); break;
+    case GG_Q4_0: deq_q4_0(src, dst, n); break;
+    case GG_IQ4_NL: deq_iq4_nl(src, dst, n); break;
+    case GG_Q4_K: deq_q4_k(src, dst, n); break;
+    case GG_Q5_K: deq_q5_k(src, dst, n); break;
+    case GG_Q6_K: deq_q6_k(src, dst, n); break;
+    case GG_IQ4_XS: deq_iq4_xs(src, dst, n); break;
+    default: fprintf(stderr, "q4e: cannot dequantize type %s (%u)\n", gg_type_name(type), type); exit(1);
+    }
+}
+
+=====
+       # MTP: token sampled ahead (its predecessor is already fed and in hist)
+        self.mtp = bool(L.q4e_api_mtp(self.e))
+        self.lock = threading.Lock()
+        self.cache = None         # q4sched.StateCache: sequence states of other conversations
+        self.turn_end = None      # token id that ends a chat turn: the end of the system turn becomes a checkpoint
+        self.restored = 0         # tokens the last prefill took from the cache instead of feeding them
+        self.presence = (0.0, [])
+        self.par = None           # q4par.Par: generations decode in their own slots, batched
+        if parallel and not self.mtp:
+            try:
+                self.par = q4par.Par(self, parallel)
+            except RuntimeError as ex:
+                print("parallel decoding off: %s" % ex, flush=True)
+
+    def pos(self):
+        return self.lib.q4e_api_pos(self.e)
+
+    def stats(self):
+        a = (ctypes.c_double * 9)()
+        self.lib.q4e_api_stats(self.e, a)
+        return list(a)
+
+    def prefill(self, tokens, smp, cancel=None):
+        """Brings the engine to the state after `tokens`; returns the next sampled token.
+        Feeds only what the engine does not hold yet: the tokens after its current sequence when that is a prefix,
+        otherwise the current sequence is saved to the state cache and the longest cached prefix is restored."""
+        if self.e is None:
+            raise RuntimeError("the engine was reloaded")
+        if self.par is not None and self.par.take(tokens):
+            self.set_presence(*self.presence)        # the swap took slot 0's sampling flags with it
+        h = self.hist
+        extends = len(h) < len(tokens) and tokens[:len(h)] == h
+        self.restored = 0
+        ent = self.cache.best(tokens, len(h) if extends else 0) if self.cache else None
+        if ent is not None and not extends:
+            self.cache.save(self)             # swap the current conversation out
+        self.pending = []
+        if ent is not None and self.cache.load(self, ent):
+            self.restored = ent["n"]
+            new = tokens[ent["n"]:]
+        elif extends and self.hist == h:
+            new = tokens[len(h):]
+        else:
+            if self.cache and len(h) and not extends:
+                self.cache.save(self)
+            self.lib.q4e_api_reset(self.e)
+            self.hist = []
+            new = tokens
+        base = len(tokens) - len(new)
+        cut = self._checkpoint_at(tokens, base)
+        if cut:   # read up to the end of the system turn, save that state for the other conversations, go on
+            if cancel is not None and cancel.is_set():
+                return None, 0
+            arr = (ctypes.c_int32 * (cut - base))(*tokens[base:cut])
+            self.lib.q4e_api_feed(self.e, arr, cut - base, *smp)
+            self.hist = list(tokens[:cut])
+            self.cache.save(self, prefix=True)
+            new = tokens[cut:]
+        if cancel is None and (self.par is None or len(new) <= self.YIELD_CHUNK or not self.par.busy()):
+            arr = (ctypes.c_int32 * len(new))(*new)
+            nxt = self.lib.q4e_api_feed(self.e, arr, len(new), *smp)
+            self.hist = list(tokens)
+            return nxt, len(tokens) - base
+        if cancel is None:   # generations are decoding in their slots: read in blocks and let them step in between
+            # blocks of YIELD_CHUNK tokens fed whole (the streamed prefill takes them in one go), the rest with the sampling
+            start, i = len(tokens) - len(new), 0
+            while len(new) - i > self.YIELD_CHUNK:
+                part = new[i:i + self.YIELD_CHUNK]
+                arr = (ctypes.c_int32 * len(part))(*part)
+                tb = time.time()
+                self.lib.q4e_api_feed_all(self.e, arr, len(part))
+                i += len(part)
+                self.hist = list(tokens[:start + i])
+                self.par.yield_lock(time.time() - tb)
+            part = new[i:]
+            arr = (ctypes.c_int32 * len(part))(*part)
+            nxt = self.lib.q4e_api_feed(self.e, arr, len(part), *smp)
+            self.hist = list(tokens)
+            return nxt, len(tokens) - base
+        # background work: feed in blocks, so that interactive work waiting behind it can preempt it
+        start, nxt = len(tokens) - len(new), None
+        for i in range(0, len(new), self.PREEMPT_CHUNK):
+            if cancel.is_set():
+                self.hist = list(tokens[:start + i])
+                return None, start + i - base
+            part = new[i:i + self.PREEMPT_CHUNK]
+            arr = (ctypes.c_int32 * len(part))(*part)
+            nxt = self.lib.q4e_api_feed(self.e, arr, len(part), *smp)
+        self.hist = list(tokens)
+        return nxt, len(tokens) - base
+
+    def _checkpoint_at(self, tokens, base):
+        """Where to save a shared checkpoint while feeding tokens[base:]: just after the first end of turn (the
+        system prompt, tools included), when that prompt is long, lies in the part to feed, is followed by more
+        tokens, and is not saved yet. 0: none."""
+        if not self.cache or self.turn_end is None:
+            return 0
+        try:
+            cut = tokens.index(self.turn_end) + 1
+        except ValueError:
+            return 0
+        if cut + 1 < len(tokens) and tokens[cut] in self.newline_ids:
+            cut += 1
+        if cut < self.cache.MIN_TOKENS or cut <= base or cut >= len(tokens) or self.cache.has(tokens[:cut]):
+            return 0
+        return cut
+
+    # Blocks of 2048: the streamed prefill pays the copy of the experts once per block (~1.6 s), so smaller blocks
+    # would read slower than the old path; the price is that other chats wait up to ~5 s per block.
+    PREEMPT_CHUNK = 2048
+    YIELD_CHUNK = 2048       # then the decoding rows get their share of time (q4par.SHARE)
+
+    def decoder(self, hold, limit):
+        """After a prefill under hold (q4par.Hold): what to decode with. In a slot of its own when one is free
+        (hold is released: other conversations prefill and decode meanwhile), else in slot 0."""
+        return q4par.decoder(self, hold, limit)
+
+    def set_presence(self, presence, ids=()):
+        """Presence penalty for the next samples; ids: the tokens of the text being generated so far (the
+        sampler then adds each token it samples)."""
+        ids = list(ids)
+        self.presence = (presence, ids)
+        arr = (ctypes.c_int32 * max(1, len(ids)))(*ids)
+        self.lib.q4e_api_set_presence(self.e, float(presence), arr, len(ids))
+
+    def step(self, tok, smp):
+        if self.pending:                      # MTP: already fed, already sampled
+            return self.pending.pop(0)
+        if self.mtp:
+            out = (ctypes.c_int32 * 2)(); pr = (ctypes.c_float * 2)()
+            n = self.lib.q4e_api_step_spec(self.e, tok, smp[0], smp[1], smp[2], smp[3], out, pr)
+            self.hist.append(tok)
+            if n == 2:
+                self.hist.append(out[0])
+                self.pending = [out[1]]
+            return out[
+=====
+12 thread), 8 core E e 2 core LP-E, in tutto 22 thread |
+| Istruzioni CPU | AVX2, FMA, F16C, **AVX-VNNI** (prodotti int8 a 256 bit), BMI2, GFNI, VAES, SHA. **Niente AVX-512 e niente AMX** |
+| Cache | L2 da 2 MB per core P o per gruppo di core E (22 MB in totale); L3 da 24 MB condivisa (i core LP-E stanno sul tile SoC, fuori da questa L3) |
+| RAM | 32 GB LPDDR5x Micron a 7.467 MT/s, bus da 128 bit: picco teorico 119,5 GB/s. Saldata, non espandibile |
+| GPU dedicata | RTX 4060 Laptop, architettura Ada (sm_89): 24 SM, L2 da 32 MB, 8 GB GDDR6 a 128 bit, picco 256 GB/s. Limite di potenza attuale 44 W (va da 5 a 65 W) |
+| Collegamento GPU | PCIe 4.0 **x8** (la scheda madre arriverebbe a Gen5) |
+| GPU integrata | Intel Arc (Meteor Lake, 8 core Xe), usa la stessa RAM di sistema |
+| SSD | Samsung MZAL81T0HDLB, NVMe da 1 TB, 307 GB liberi |
+| Software | CUDA 13.5 su Windows con MSVC (Build Tools 2026); in WSL2 Ubuntu 24.04 ci sono CUDA 13.0 e gcc 13 |
+| Driver GPU | 621.47, in modalità WDDM. Le stream memory operations e l'accesso della GPU alla memoria paginabile **non sono disponibili** |
+| Memoria libera | Su Windows **6,94 GiB di VRAM** (il resto lo usa il desktop). WSL2 di default vede **solo 16 GB** di RAM |
+
+### 1.2 Misure
+
+I sorgenti dei test sono in [benchmark/](benchmark/).
+
+| Misura | Windows nativo | WSL2 | Cosa vuol dire |
+|---|---:|---:|---|
+| Lettura dalla VRAM | 218 GB/s | 219 GB/s | 85% del picco: è il limite reale per le parti fisse del modello |
+| Lettura dalla L2 della GPU (16 MB) | 528 GB/s | 565 GB/s | Un vettore che entra in L2 si rilegge quasi gratis |
+| Copia RAM→GPU (memoria bloccata) | 12,2 GB/s | 12,0 GB/s | Il PCIe x8 limita molto: copiare gli esperti per ogni token non conviene |
+| GPU che legge direttamente la RAM | 10,3 GB/s | 10,6 GB/s | Il piano B di ds4: troppo lento |
+| Un passaggio GPU→CPU→GPU con le chiamate del driver | 91 µs | 118 µs | ×40 strati = 3,6-4,7 ms per token |
+| **Lo stesso passaggio con spin su memoria condivisa** (8 KB per verso) | **17 µs** | **24 µs** | ×40 strati = **0,7-1 ms per token**: il design ibrido regge |
+| Lancio di un kernel CUDA, uno dopo l'altro | 13,9 µs | 11,9 µs | Con circa 800 kernel per token sarebbero 11 ms persi |
+| **Lancio di un kernel dentro un CUDA Graph** | **1,2 µs** | **1,2 µs** | I CUDA Graph sono obbligatori |
+| Lettura dalla RAM, 1 thread | – | 18,6 GB/s | |
+| Lettura dalla RAM, 16 thread | – | **82 GB/s** | 69% del picco (normale per Meteor Lake); con 22 thread non migliora |
+| Esperti Q4 sulla CPU (8 esperti × 40 strati, 503 MB) | – | **10 ms** (16 thread, 50 GB/s) | Il primo tentativo ingenuo impiegava 19-66 ms: la disposizione del lavoro conta moltissimo |
+| SSD, letture casuali da 4 KB, 32-64 thread | – | 134.000-180.000 IOPS, 240-360 µs | Dentro WSL c'è il disco virtuale: su Windows nativo la latenza dovrebbe essere più bassa |
+
+### 1.3 Cosa ne segue per il motore
+
+1. **Due memorie separate, con due bande che si sommano.**
+   - La GPU legge la VRAM a circa 218 GB/s, la CPU legge la RAM a circa 82 GB/s, e non si danno fastidio.
+   - Il PCIe a circa 12 GB/s è il collo di bottiglia: per ogni token devono passarci solo vettori, non pesi.
+2. **La latenza delle chiamate del driver si può evitare.**
+   - Con CUDA Graph più spin su memoria condivisa, il costo fisso per token scende sotto i 2 ms.
+3. **La CPU va trattata come una macchina a bassa latenza.**
+   - Thread fissati sui core P ed E, che restano in spin durante la generazione.
+   - Ogni thread lavora su un blocco contiguo di righe, con più accumulatori.
+   - I core LP-E vanno esclusi. Più di 16 thread non serve.
+4. **Windows nativo è da preferire a WSL2.**
+   - WSL2 limita la RAM (16 GB di default) e passa da un disco virtuale.
+   - Le prestazioni della GPU sono uguali nei due casi.
+   - Su Windows serve un porting: ds4 usa pthread, mmap e pread.
+5. **Potenza e calore.**
+   - Il carico è misto: la CPU tira al massimo la memoria mentre la GPU lavora. Su un portatile il limite di potenza complessivo può abbassare le frequenze.
+   - Va misurato sotto carico prolungato.
+   - Il piano energetico attivo è "thermgov", uno personalizzato.
+
+---
+
+## 2. Il modello: Qwen4-35B-A3B nel dettaglio
+
+I dati vengono da `config.json` e dalle intestazioni dei 33 file safetensors ufficiali: 1.466 tensori, 113,6 GB in BF16.
+
+### 2.1 Struttura
+
+- **40 strati.** Lo schema `lllF` si ripete 10 volte: 30 strati Gated DeltaNet (attenzione lineare) e 10 strati di attenzione sparsa (QSA).
+- **Dimensione nascosta 2.048, con iper-connessioni** (`hc_count=4`). Il flusso residuo è in realtà largo 4 × 2.048 = 8.192. Ogni strato ha due "mixer" (prima dell'attenzione e prima del MoE):
+  - una normalizzazione sugli 8.192 valori;
+  - una proiezione a basso rango 8192→256→8192;
+  - pesi di iniezione 4×8192.
+
+  Da soli fanno 0,67 GB in BF16: è un costo per token che non ci si aspetta.
+- **Gated DeltaNet**, per 30 strati:
+  - proiezione qkv 2048→8192, poi z 2048→4096, poi a e b 2048→32;
+  - convoluzione con kernel 4;
+  - 16 teste QK e 32 teste V da 128;
+  - uscita 4096→2048, con gate sigmoide.
+  - Lo stato è fisso, 32×128×128 in fp32 = 2 MiB per strato (60 MiB in tutto), qualunque sia la lunghezza del contesto.
+- **Attenzione sparsa QSA**, per 10 strati:
+  - 16 teste Q e 2 teste KV, da 256;
+  - RoPE parziale (25%, cioè 64 dimensioni) in versione MRoPE: lavora su 3 assi (testo, immagine, video), con theta 10⁷;
+  - gate sigmoide sull'uscita.
+  - Un indicizzatore leggero (4 teste da 128 e 1 chiave da 128) dà un punteggio a blocchi di 4 token e sceglie i 512 blocchi migliori (2.048 token, `indexer_budget`) più la coda non ancora completa.
+  - Di conseguenza, durante la generazione **l'attenzione legge al massimo circa 2.048 posizioni** per strato, anche con 1 milione di token di contesto. Solo il punteggio dei blocchi cresce con il contesto, ed è leggero: 128 dimensioni ogni 4 token.
+- **MoE in ogni strato**:
+  - 256 esperti, ne vengono scelti 8 (softmax e poi top-8 rinormalizzato);
+  - ogni esperto ha gate e up 2048→512 e down 512→2048, con SwiGLU;
+  - c'è anche **un esperto condiviso** della stessa forma, con un suo gate sigmoide.
+- **Tabella n-gram (PLE)**, nello strato 2:
+  - Per ogni token si calcolano gli hash dei 2-grammi e dei 3-grammi, con 8 teste ciascuno: **16 righe** prese da una tabella da 160 milioni di righe × 128 in BF16 (41 GB, divisa in 128 pezzi per comodità).
+  - Ogni riga pesa **256 byte**, quindi per token si leggono 16 righe = 4 KB utili.
+  - Le 16 righe formano un vettore da 2.048 che passa per una proiezione chiave 2048→8192 e una proiezione valore 2048→2048, un gate per ognuno dei 4 flussi e una convoluzione dilatata con kernel 4.
+- **MTP**: un solo strato in più (attenzione, MoE da 256 esperti, iper-connessioni) per la generazione speculativa.
+- **Ingresso e uscita**: la tabella degli embedding (248.320 × 2.048, 1,02 GB) si consulta riga per riga. La proiezione finale lm_head è separata (non condivide i pesi) e pesa 1,02 GB.
+- **Visione**: un ViT da 27 blocc
+=====
+# paddock
+
+I have a gaming laptop: an RTX 4060 with 8 GB of video memory, a Core Ultra 9
+185H, 32 GB of RAM. Nothing special. I wanted to run a real model on it, not a
+toy, and Qwen4-35B-A3B looked like the right one: 35 billion parameters, but a
+mixture of experts that only touches about 3 billion of them for each token.
+
+The general purpose engines run it, but they have to work for every model and
+every machine. So I wrote one that works for exactly one model and exactly this
+kind of machine. That's paddock.
+
+On my laptop it writes at about **48 tokens per second**, reads long prompts at
+**150-220 tokens per second**, and uses **4.7 GB** of the 8 GB of video memory,
+with a 32k context. The full numbers, including where llama.cpp does better,
+are on the [benchmarks page](https://ssilvestri15.github.io/paddock/bench.html).
+
+## How it works, in short
+
+The model has 40 layers. Each layer has a part that every token needs
+(attention, a recurrent block, a router, a shared expert) and 256 experts, of
+which the router picks 8.
+
+The part every token needs lives on the GPU. The experts don't fit, so they
+are split by how often they are used: the 1,100 most popular ones sit in video
+memory, the other ~9,000 stay in RAM and the CPU computes them. At every layer
+the GPU writes "I need experts 12, 77, 140..." into shared memory, CPU threads
+that are already waiting pick it up, and the answer goes back the same way.
+No driver calls in the middle, 40 times per token.
+
+Prompts are read in blocks of 256 tokens on the GPU's tensor cores, and the
+CPU groups the work by expert so each expert's weights are read once per block
+instead of once per token. The conversation memory (the KV cache) is kept in
+fp16 and only takes video memory as the chat grows.
+
+That's most of it. The longer story, with the details, is on
+[the how-it-works page](https://ssilvestri15.github.io/paddock/tech.html), and
+the full notes (in Italian, with every measurement and every dead end) are in
+[analisi-motore-qwen4.md](analisi-motore-qwen4.md).
+
+## What you get
+
+- A desktop app (Windows, a native window) with chats, an agent that can use
+  tools on your computer, voice input, and a switch to an uncensored variant of
+  the model.
+- An OpenAI-compatible API on localhost (`/v1/chat/completions`, with tool
+  calls), so tools like opencode can use it. There's a ready config in
+  `engine/opencode.example.json`. An Anthropic-compatible one too
+  (`/v1/messages`, with tool use, thinking and streaming).
+- Chats share one engine: each conversation's state is saved to disk and
+  restored when you come back to it, instead of being read again.
+- Up to three conversations write at the same time, each with its own cache in
+  VRAM, stepped together in one GPU graph: on the RTX 4060 Laptop, 52 tok/s in
+  all for two instead of 37 for one (`--parallel`, off with `--mtp`).
+
+## Running it
+
+You need Windows 11, an NVIDIA GPU of the RTX 40 generation with 8 GB or more,
+an Intel CPU with AVX-VNNI (12th gen or newer), 32 GB of RAM, the Visual Studio
+Build Tools, the CUDA toolkit and Python 3 with `tokenizers` and `jinja2`.
+And the model: the two files of unsloth's `Qwen4-35B-A3B-UD-IQ4_XS` GGUF,
+about 32 GB.
+
+```sh
+cd engine
+./mk.sh build.bat          # from Git Bash, or build.bat from cmd
+```
+
+Then double-click `engine/bin/paddock.exe`. The first time it asks for the
+model file. Loading takes about a minute.
+
+If you only want the API:
+
+```sh
+python engine/py/q4server.py -m path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+`python engine/py/q4server.py --help` lists the options.
+
+## Honest limits
+
+It's built for one model and tuned for one laptop. Another GPU generation
+needs a change in `build.bat`; another model needs a lot more than that. It
+runs on Windows only. And it's a personal project: it works well for me every
+day, but it hasn't seen many other machines yet.
+
+## Thanks
+
+[ds4](https://github.com/antirez/ds4) by antirez showed the way: the CPU
+reference implementation of the model is a port of its code, and its CUDA side
+guided mine. [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) gave
+the quantization formats and the GGUF layout, and are the reference I check
+the accuracy against.
+
+MIT license, see [LICENSE](LICENSE) and `engine/LICENSES/`.
