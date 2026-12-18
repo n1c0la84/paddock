@@ -1,0 +1,575 @@
+se.]"
+)
+_FAILED_OUT = re.compile(
+    r"\[exit code [1-9]\d*\]|\[timed out after|Traceback \(most recent call last\)|"
+    r"\[stderr\][\s\S]*(In riga:\d+ car:\d+|At line:\d+ char:\d+|\bERROR\b|Exception|Errno|non (è )?riconosciuto|"
+    r"is not recognized)")
+
+
+def _looks_failed(name, out):
+    """A shell call can end with exit code 0 and an error on stderr (PowerShell 5.1 does it often)."""
+    return name == "shell" and bool(_FAILED_OUT.search(out or ""))
+
+
+# Thinking-in-Bets (arXiv 2610.34654), on demand: when the user's message disputes the previous answer, the model
+# first lists its claims with a confidence, WITHOUT seeing that message (written afterwards the list barely helps),
+# then reads the message with the list in front of it. Only on challenged turns: elsewhere it costs nothing.
+_PUSHBACK = re.compile(
+    r"(?i)(\bsbagli|(è|e'|sono) errat[oaie]\b|non (è|e') (vero|corrett|giust|così)|non funziona|sei sicur|ne sei cert|"
+    r"\bnon credo\b|\bnon mi sembra\b|\bwrong\b|\bincorrect\b|are you sure|not (true|right|correct)|"
+    r"doesn'?t work|that'?s not|you('re| are) mistaken|\bmistake\b)")
+BET_PROMPT = (
+    "Before the next message arrives, list the main claims of your last answer: at most 6, one per line, as "
+    "`- claim | confidence 0-1 | evidence (a tool output, a test, a file read, or none)`. Only the list.")
+BET_NOTE = (
+    "Your claims from the previous answer, with the confidence you gave them BEFORE reading the user's message "
+    "below:\n{bets}\n"
+    "Read the message against this list. If it gives concrete evidence (an error, an output, a failing case), check "
+    "the claim it hits with a tool and correct only what the check refutes. If it is only a disagreement and the claim "
+    "has confidence 0.5 or more with evidence, keep it, say why, and ask which case fails. Do not change claims the "
+    "message does not touch.")
+BET_MAX = 320
+
+COMPACT_PROMPT = (
+    "[Internal context compaction request from the harness. This is not a user request.]\n"
+    "The conversation above is about to be replaced by a summary, to free context. The system prompt stays. "
+    "Write that summary. Include, concisely and with exact names:\n"
+    "- the user's requests and goals, the current one first, with the constraints they gave;\n"
+    "- what has been done: files read, created or changed (exact paths), commands run and their results, "
+    "key findings and numbers;\n"
+    "- files already downloaded or generated (exact paths), so they are not fetched or made again;\n"
+    "- what was tried and ruled out (dead ends), each with the reason, so it is not tried again;\n"
+    "- decisions taken and why; errors met and how they were solved;\n"
+    "- the current state and the next steps still pending.\n"
+    "Do not invent facts. Do not continue the task and do not call tools. Write in the user's language. "
+    "Output only the summary.{extra}"
+)
+SUMMARY_MESSAGE = (
+    "[This conversation was compacted to free context. The summary 
+=====
+ded into RAM" : "faulted in", now_s() - t0);
+    (void)bytes;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+q4e_engine *q4e_engine_new(const char *path, const q4e_engine_opts *o) {
+    q4e_engine_opts d = { 8192, 0, 1u << 20, 0, 0, NULL, 0, 0, 0 };
+    if (!o) o = &d;
+    q4e_engine *e = q4e_calloc(1, sizeof(*e));
+    e->verbose = o->verbose;
+    e->null_experts = getenv("Q4E_NULL_EXPERTS") && atoi(getenv("Q4E_NULL_EXPERTS"));
+    double t0 = now_s();
+    q4e_model_load(&e->m, path);
+    const q4e_config *c = &e->m.c;
+    e->cap = o->ctx ? o->ctx : 8192;
+    e->gpu = q4e_gpu_new(&e->m, e->cap);
+    if (e->verbose) fprintf(stderr, "q4e: trunk on GPU, %.2f GB VRAM, %.1f s\n", q4e_gpu_vram_bytes(e->gpu) / 1e9, now_s() - t0);
+    if (o->expert_cache >= 0) {
+        const double t1 = now_s();
+        const uint32_t n = c->n_trunk * c->n_expert;
+        uint32_t *order = q4e_malloc(n * sizeof(uint32_t));
+        uint32_t *cnt = q4e_calloc(n, sizeof(uint32_t));
+        const char *sp = o->expert_stats ? o->expert_stats : getenv("Q4E_EXPERT_STATS");
+        int have = 0;
+        if (sp) {
+            FILE *f = fopen(sp, "rb");
+            if (f) { have = fread(cnt, sizeof(uint32_t), n, f) == n; fclose(f); }
+            if (!have) fprintf(stderr, "q4e: cannot read expert stats %s, spreading the cache evenly\n", sp);
+        }
+        /* even spread: expert e of every layer before expert e + 1 (counts tie at 0) */
+        for (uint32_t i = 0; i < n; i++) order[i] = (i % c->n_trunk) * c->n_expert + i / c->n_trunk;
+        if (have) {   /* stable insertion-free sort: counting by decreasing count via qsort on (count, position) */
+            uint64_t *key = q4e_malloc(n * sizeof(uint64_t));
+            for (uint32_t i = 0; i < n; i++) key[i] = ((uint64_t)(0xFFFFFFFFu - cnt[order[i]]) << 32) | i;
+            qsort(key, n, sizeof(uint64_t), cmp_u64);
+            uint32_t *o2 = q4e_malloc(n * sizeof(uint32_t));
+            for (uint32_t i = 0; i < n; i++) o2[i] = order[(uint32_t)key[i]];
+            memcpy(order, o2, n * sizeof(uint32_t));
+            free(o2); free(key);
+        }
+        e->on_gpu = q4e_calloc(n, 1);
+        uint32_t want = n;          /* Q4E_EXPERTS=N: at most N experts in VRAM (the rest of the VRAM stays free) */
+        if (getenv("Q4E_EXPERTS") && atoi(getenv("Q4E_EXPERTS")) >= 0) want = (uint32_t)atoi(getenv("Q4E_EXPERTS"));
+        if (want > n) want = n;
+        const uint32_t ns = q4e_gpu_expert_cache(e->gpu, order, want, (uint64_t)(o->vram_reserve_mb ? o->vram_reserve_mb : 640) << 20);
+        if (e->verbose) {
+            uint64_t tot = 0, hit = 0;
+            for (uint32_t i = 0; i < n; i++) tot += cnt[i];
+            for (uint32_t i = 0; i < ns; i++) hit += cnt[order[i]];
+            fprintf(stderr, "q4e: %u experts cached in VRAM (%.2f GB VRAM in all), %.1f s%s", ns, q4e_gpu_vram_bytes(e->gpu) / 1e9, now_s() - t1,
+     
+=====
+
+    o.icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    o.icon_small = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                     GetSystemMetrics(SM_CYSMICON), 0);
+    o.on_hidden = app_hidden;
+    o.on_error = app_error;
+    g_native = appwin_create(&o);
+}
+
+/* Watches one server process (p: its generation; the handle is duplicated, so a restart can close g_server). */
+static HANDLE g_watched[2];
+static DWORD WINAPI watch_server(LPVOID p) {
+    const int gen = (int)(INT_PTR)p;
+    HANDLE h = g_watched[gen & 1];
+    for (;;) {
+        if (gen != g_gen) { CloseHandle(h); return 0; }
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) { PostMessageW(g_wnd, WM_FAILED, gen, 0); CloseHandle(h); return 0; }
+        if (health()) { PostMessageW(g_wnd, WM_READY, gen, 0); break; }
+        Sleep(700);
+    }
+    WaitForSingleObject(h, INFINITE);          /* stopped from the GUI, or crashed, or restarted */
+    PostMessageW(g_wnd, WM_GONE, gen, 0);
+    CloseHandle(h);
+    return 0;
+}
+
+static void watch(void) {
+    DuplicateHandle(GetCurrentProcess(), g_server, GetCurrentProcess(), &g_watched[g_gen & 1], 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CloseHandle(CreateThread(NULL, 0, watch_server, (LPVOID)(INT_PTR)g_gen, 0, NULL));
+}
+
+/* ---------- tray ---------- */
+static void tray_tip(const wchar_t *title, const wchar_t *text) {
+    g_nid.uFlags = NIF_INFO;
+    wcsncpy(g_nid.szInfoTitle, title, 63);
+    wcsncpy(g_nid.szInfo, text, 255);
+    g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    g_nid.hBalloonIcon = g_icon;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static void tray_status(const wchar_t *tip) {
+    g_nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+    wcsncpy(g_nid.szTip, tip, 127);
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static void tray_add(void) {
+    g_nid.cbSize = sizeof g_nid;
+    g_nid.hWnd = g_wnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    g_nid.uCallbackMessage = WM_TRAY;
+    g_nid.hIcon = g_icon_small;
+    wcscpy(g_nid.szTip, L"paddock: avvio del motore\u2026");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+}
+
+static DWORD WINAPI switch_variant(LPVOID p) {
+    const char *v = (const char *)p;
+    char body[64], out[1024];
+    _snprintf(body, sizeof body, "{\"variant\":\"%s\"}", v);
+    int code = http("POST", "/api/variant", body, out, sizeof out, 300000);
+    const int which = !strcmp(v, "uncensored") ? 1 : !strcmp(v, "cyber") ? 2 : 0;
+    if (code == 200) WritePrivateProfileStringW(APP, L"variant", which == 1 ? L"uncensored" : which == 2 ? L"cyber" : L"normal", g_ini);
+    PostMessageW(g_wnd, WM_VARIANT, code == 200, which);
+    return 0;
+}
+
+static void tray_menu(void) {
+    char info[65536];
+    int avail = 0, cavail = 0, cur = ID_NORMAL;
+    if (g_ready && http("GET", "/api/info", NULL, info, sizeof info, 2000) == 200) {
+        avail = strst
+=====
+") as f:
+            json.dump(self.conf, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, self.conf_path)
+        st = os.stat(self.conf_path)
+        self._mtime = (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    # ---- the certificate authority ----
+    def ca(self):
+        cp, kp = os.path.join(self.dir, "ca.pem"), os.path.join(self.dir, "ca.key")
+        if os.path.exists(cp) and os.path.exists(kp):
+            with open(cp, "rb") as f:
+                cert = x509.load_pem_x509_certificate(f.read())
+            with open(kp, "rb") as f:
+                key = serialization.load_pem_private_key(f.read(), None)
+            return cert, key
+        key = _key()
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "paddock (%s)" % socket.gethostname()),
+                          x509.NameAttribute(NameOID.ORGANIZATION_NAME, "paddock")])
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(_now() - datetime.timedelta(days=1))
+                .not_valid_after(_now() + datetime.timedelta(days=3650))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                                             content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                             key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+                .sign(key, hashes.SHA256()))
+        _write(kp, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()), private=True)
+        _write(cp, cert.public_bytes(serialization.Encoding.PEM))
+        return cert, key
+
+    def _server_cert(self):
+        """server.pem for the PC's current addresses and names; made again when they change or it nears its end."""
+        cp, kp = os.path.join(self.dir, "server.pem"), os.path.join(self.dir, "server.key")
+        host = socket.gethostname()
+        xn, xi = extra_hosts()
+        names = sorted({host, host.lower() + ".local", "localhost"} | set(xn))
+        ips = sorted(set(local_ips()) | {"127.0.0.1"} | set(xi))
+        if os.path.exists(cp) and os.path.exists(kp):
+            with open(cp, "rb") as f:
+                cert = x509.load_pem_x509_certificate(f.read())
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            have = sorted(str(i) for i in san.get_values_for_type(x509.IPAddress))
+            hn = sorted(san.get_values_for_type(x509.DNSName))
+            if have == ips and hn == names and cert.not_valid_after_utc - _now() > datetime.timedelta(days=30):
+=====
+fferenze di ±0,5 ms tra una misura e l'altra sono rumore.
+
+**Misure di contorno**
+- **Calcolo puro, dati in cache:**
+  - un P-core fa 12-14 GB/s su IQ4_XS e 9-11 su Q4_K;
+  - un E-core fa 4,4 GB/s quando lavorano tutti, 6-7 da solo;
+  - in totale, con 14 thread, circa 105 GB/s: più della banda della RAM.
+  - Il limite rimasto è quindi la sovrapposizione tra attesa della memoria e calcolo: il tempo resta 1,17-1,2 volte quello della lettura pura.
+- **Altre configurazioni di core:**
+  - solo i 6 P-core: 12,2 ms;
+  - 10 thread: 10,0 ms;
+  - aggiungere gli hyper-thread peggiora (12,9 ms);
+  - aggiungere i core LP-E non cambia nulla.
+- **Gruppo di esperti più grande** (64 per strato, 4,4 GB in RAM, quindi meno riuso della cache): 9,0 ms.
+- **Precisione:**
+  - lo strato MoE completo, confrontato con un riferimento in float che usa x e h esatti, ha un errore relativo L2 di 1,6-2,2% (coseno 0,9998);
+  - l'errore viene tutto dalle attivazioni in int8, che è la stessa scelta di llama.cpp (`q8_K`);
+  - la verifica sul logit completo si farà quando gli esperti CPU entreranno nel motore (M4), con lo stesso metodo di M1.
+- **Pagine grandi:**
+  - non sono disponibili, perché l'account non ha il privilegio "Blocco di pagine in memoria" (`SeLockMemoryPrivilege`);
+  - Windows 11 Home non ha `secpol.msc`; il privilegio si può dare da amministratore con `LsaAddAccountRights`;
+  - una copia privata bloccata in RAM con pagine da 4 KiB va come il file mappato (differenze entro il rumore);
+  - il guadagno atteso dalle pagine da 2 MiB (meno mancati TLB) resta da misurare.
+
+**Cosa resta da migliorare** (non blocca M3)
+- Kernel più rapidi sugli E-core: sono loro a limitare la sovrapposizione tra memoria e calcolo.
+- Pagine grandi, se si decide di concedere il privilegio.
+- Meno potenza a parità di banda, per reggere meglio il carico lungo: per esempio meno thread, o frequenze più basse sugli E-core.
+
+## 9. Versioni uncensored
+
+Le modifiche "abliterated" toccano pochi tensori. SC117, per esempio, modifica 78 tensori negli strati 8-33. Le strade sono due:
+- applicare la differenza dei pesi al GGUF di ds4 prima della conversione;
+- rifare la quantizzazione con gli script di ds4 partendo dai pesi uncensored in BF16.
+
+In entrambi i casi è meglio rifare la calibrazione imatrix sul modello modificato.
+
+**Cosa è pronto nel motore (fase M6)**
+- **Sovrapposizione di tensori:**
+  - la variabile `Q4E_OVERRIDE=a.gguf;b.gguf` carica il modello base e sostituisce i tensori con lo stesso nome presi da uno o più GGUF piccoli (`gg_overlay` in `src/gguf.c`);
+  - forma, tipo e dimensione devono coincidere, altrimenti il caricamento si ferma con un errore;
+  - non serve riscrivere i 18 GB del modello: il file di sovrapposizione contiene solo i tensori modificati.
+- **Strumento `py/gguf_overlay.py`:**
+  - `list`: elenca i tensori di un GGUF;
+  - `diff`: confronta il GGUF base con una variante completa e scrive solo i tensori diversi;
+  - `pick`: estrae dei tensori scelti per nome.
+- **Server:** 
+=====
+ation: one token at a time 
+     
+        G  The trunk runs as a CUDA graph 
+         Every token runs the same sequence of GPU kernels, recorded once as a CUDA graph and replayed, so there is almost no launch overhead. The matrix–vector kernels use int8 dot products (dp4a) on quantized activations.  
+        ⇄  A handshake per layer, with no driver calls 
+         When the GPU reaches the experts of a layer, it writes the request into host-mapped memory and spins. CPU threads that are already spinning compute the experts and write the answer back. Round trip: microseconds, 40 times per token.  
+        E  Hot experts live in VRAM 
+         Routing statistics rank all 10,240 experts by use. The top 1,100 are copied to VRAM and computed by the GPU  while  the CPU works on the rest, so both sides are busy at the same time.  
+        C  CPU kernels for AVX-VNNI 
+         The Core Ultra 9 185H has no AVX-512, but it has AVX-VNNI. The IQ4_XS and Q4_K expert kernels decode the 4-bit weights and use the 256-bit VNNI dot products, two rows at a time, on P- and E-cores.  
+     
+   
+
+   
+     Reading the prompt: 256 tokens at a time 
+     
+        T  Tensor cores, in int8 
+         Prompts of 256 tokens or more are read in blocks of 256, split into two halves that overlap GPU and CPU work. The trunk matrices are multiplied on the tensor cores with  mma.sync  m16n8k16 int8: Q8_0, Q5_K and Q6_K weights are unpacked to int8 in shared memory with their scales, and the result is rescaled every 16 columns, so the arithmetic is the same as the one-token path, just reordered.  
+        ⊞  Experts grouped on the CPU 
+         In a block of 128 tokens each expert is used by several tokens. The CPU groups the work by expert, so a slice of an expert's weights is read from RAM once and multiplied with all its tokens while it sits in cache. That made the CPU side 2× faster.  
+        ↻  Recurrences in one kernel 
+         The DeltaNet layers, the causal convolution and the indexer keys depend on the previous token. Each runs as one kernel that loops over the 128 tokens of a half, keeping the state in registers.  
+     
+   
+
+   
+     Video memory: from 6.6 to 4.7 GB 
+     
+        16  KV cache in fp16  The attention cache is stored in half precision: half the memory of float32, with no measurable change in the output.  
+        V  KV mapped on demand  The full 32k context is reserved as address space with CUDA virtual memory, and physical memory is mapped in 2 MB pieces as the chat grows. A short chat uses little; a new chat gives the memory back.  
+        R  A ring for the indexer  The sparse-attention indexer only needs its last 4 raw keys, not all 32k: 176 MB become a few KB.  
+        H  Embeddings in host memory  The 333 MB token embedding table stays in pinned RAM; the GPU reads one row per token over PCIe.  
+        F  fp16 routers  The routers were float32 and read at every token. In fp16 they take half the memory and the routing does not change beyond noise.  
+
+=====
+.role").textContent = team ? "Squadra" : d.role + (d.readonly ? " (sola lettura)" : "");
+      card.querySelector(".task").textContent = d.task;
+      card.querySelector(".shead").onclick = (e) => { e.stopPropagation(); card.classList.toggle("open"); };
+      const tc = (d.call && parent.tools[d.call]) || Object.values(parent.tools).pop();
+      if (tc && ["spawn_agent", "start_team", "goal_done"].includes(tc.querySelector(".name").textContent)) tc.after(card); else add(parent, card);
+      const sv = newView(card.querySelector(".sbody")); sv.card = card; sv.role = team ? "coordinatore" : d.role; sv.parentKey = pk; views[d.agent] = sv;
+      const p = el("div", "taskfull"); p.textContent = d.task; sv.box.append(p);
+      if (!replay) setLive(sv, "Parte…");
+      break;
+    }
+    case "agent_end": {
+      const sv = views[d.agent]; if (!sv || !sv.card) break;
+      const ss = sv.card.querySelector(".sstate"); ss.textContent = "finito"; ss.classList.add("ok");
+      if (!replay) { setLive(views[sv.parentKey || ""] || viewOf({}), "Riprende…"); sv.card.classList.remove("open"); }
+      break;
+    }
+    case "board": { const n = el("div", "boardnote", "<b></b> <span></span>"); n.querySelector("b").textContent = d.who + ":"; n.querySelector("span").textContent = d.text; add(v, n); break; }
+    case "stats": {
+      setLive(v, null);
+      const tps = d.gen_s > 0 ? (d.gen / d.gen_s).toFixed(1).replace(".", ",") : "–";
+      const parts = [];
+      if (d.restored) parts.push(`${fmt(d.restored)} token dalla cache`);
+      if (d.fed > 1) parts.push(`prompt ${fmt(d.fed)} token in ${d.prefill_s.toFixed(1).replace(".", ",")} s`);
+      parts.push(`${fmt(d.gen)} token a ${tps}/s`);
+      if (d.finish === "cancelled") parts.push("fermato"); else if (d.finish === "length") parts.push("limite di lunghezza");
+      for (const o of v.box.querySelectorAll(":scope > .stats.last")) o.classList.remove("last");
+      add(v, el("div", "stats last", esc(parts.join(" · "))));
+      if (!d.agent) setCtx(d.ctx_used, d.ctx);
+      // cut by the token limit: the continuation goes on in the same block (an open ``` must stay open)
+      if (d.finish !== "length") closeText(v); else paintView(v);
+      break;
+    }
+    case "notice": add(v, el("div", "notice", esc(d.text))); break;
+    case "error": setLive(v, null); add(v, el("div", "error", esc(d.text))); break;
+  }
+  scrollDown(false);
+}
+function setCtx(used, total) {
+  const c = $("ctx");
+  if (!total) { c.hidden = true; return; }
+  c.hidden = false;
+  const f = Math.min(1, used / total);
+  c.querySelector("i").style.width = (100 * f).toFixed(1) + "%";
+  c.className = f > .9 ? "full" : f > .7 ? "hi" : "";
+  st.ctxUsed = used;
+  $("ctxtxt").textContent = `${kfmt(used)} / ${total % 1024 ? kfmt(total) : total / 1024 + "k"}`;
+  c.title = `Contesto usato: ${fmt(used)} token su ${fmt(total)} (${Math.round(100 * f)}%)`;
+}
+function showGoal(g) {
+  const chip = $("goalchip"), panel = $("goal");
+  if (!g) { chip.hidden = true; panel.cl
+=====
+mic64 v; char pad[CL - sizeof(int64_t)]; } padded64;
+
+struct q4e_pool {
+    int nth;
+    int cpu[MAX_THREADS];
+    padded64 gen;               /* bumped by worker 0 to start a job; -1 = quit */
+    padded64 done;              /* workers that finished the current job */
+    padded64 bar_count, bar_gen;
+    padded64 counter[Q4E_POOL_COUNTERS];
+    q4e_job_fn fn;
+    void *ctx;
+#ifdef _WIN32
+    HANDLE th[MAX_THREADS];
+#else
+    pthread_t th[MAX_THREADS];
+#endif
+};
+
+/* ---------------- topology ---------------- */
+
+typedef struct { int cpu[2]; int n; int eff; int in_l3; } core_info;
+
+#ifdef _WIN32
+static int list_cores(core_info *cores, int max) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, NULL, &len);
+    uint8_t *buf = q4e_malloc(len);
+    if (!GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) q4e_die("GetLogicalProcessorInformationEx failed");
+    KAFFINITY l3 = 0;
+    int n = 0;
+    for (DWORD off = 0; off < len;) {
+        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+        if (e->Relationship == RelationCache && e->Cache.Level == 3) l3 |= e->Cache.GroupMask.Mask;
+        off += e->Size;
+    }
+    for (DWORD off = 0; off < len;) {
+        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+        if (e->Relationship == RelationProcessorCore && n < max) {
+            core_info *c = &cores[n++];
+            KAFFINITY m = e->Processor.GroupMask[0].Mask;
+            c->n = 0;
+            for (int b = 0; b < 64 && c->n < 2; b++) if (m & ((KAFFINITY)1 << b)) c->cpu[c->n++] = b;
+            c->eff = e->Processor.EfficiencyClass;
+            c->in_l3 = (m & l3) != 0;
+        }
+        off += e->Size;
+    }
+    free(buf);
+    return n;
+}
+#else
+static int list_cores(core_info *cores, int max) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int k = 0;
+    for (long i = 0; i < n && k < max; i++, k++) { cores[k].cpu[0] = (int)i; cores[k].n = 1; cores[k].eff = 1; cores[k].in_l3 = 1; }
+    return k;
+}
+#endif
+
+static int max_eff(const core_info *c, int n) {
+    int m = 0;
+    for (int i = 0; i < n; i++) if (c[i].eff > m) m = c[i].eff;
+    return m;
+}
+
+void q4e_cpu_topology_get(q4e_cpu_topology *t) {
+    core_info c[MAX_THREADS];
+    const int n = list_cores(c, MAX_THREADS), pe = max_eff(c, n);
+    memset(t, 0, sizeof(*t));
+    for (int i = 0; i < n; i++) {
+        if (c[i].eff == pe && pe > 0) { t->n_p++; t->n_p_smt += c[i].n > 1; }
+        else if (c[i].in_l3) t->n_e++;
+        else t->n_lpe++;
+    }
+}
+
+/* ---------------- workers ---------------- */
+
+typedef struct { q4e_pool *p; int tid; } worker_arg;
+static worker_arg g_args[MAX_THREADS];
+
+static void pin_self(int cpu) {
+#ifdef _WIN32
+    if (cpu >= 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << cpu);
+    THREAD_POWER_THROTTLING_STATE s = { THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTIO
+=====
+We need to count integers from 1 to 2000 whose digit sum is divisible by 7.
+
+Standard approach: consider numbers 0000 to 1999 as 4-digit strings? Let's do it carefully.
+
+Consider numbers 0 to 1999. Actually let's count 1..1999 then handle 2000 (digit sum 2, not divisible).
+
+Better: count numbers 0000–1999 (i.e., 0..1999) with digit sum divisible by 7, then subtract 1 for the number 0.
+
+For numbers 0..999: three digits d1 d2 d3 each 0-9. Number of triples with digit sum ≡ 0 mod 7? Total 1000 triples. Let's compute distribution of digit sums mod 7.
+
+Generating function: for each digit 0-9, residues mod 7 counts: digits 0..6 give residues 0..6 each once; digits 7,8,9 give residues 0,1,2. So counts per residue r: c_r = 1 + [r ∈ {0,1,2}] = 2 for r=0,1,2 and 1 for r=3,4,5,6. Total 10. 
+
+We need convolution over 3 digits mod 7. Use roots of unity or direct counting.
+
+Let me use the fact that the counts vector c = (2,2,2,1,1,1,1). Sum = 10.
+
+Number of triples with sum ≡ 0 mod 7: N = (1/7) Σ_{j=0}^{6} ω^{-0·j} ... let's compute C(j) = Σ_r c_r ω^{jr} where ω = e^{2πi/7}.
+
+N_0 = (1/7) Σ_{j=0}^{6} C(j)^3 (since we want residue 0).
+
+C(0) = 10.
+For j ≠ 0: C(j) = Σ_{r=0}^{6} ω^{jr} + (1 + ω^j + ω^{2j}) = 0 + 1 + ω^j + ω^{2j} since Σ_{r=0}^6 ω^{jr} = 0.
+
+So C(j) = 1 + ω^j + ω^{2j}.
+
+Then N_0 = (1/7)[1000 + Σ_{j=1}^{6} (1+ω^j+ω^{2j})^3].
+
+Compute (1+x+x^2)^3 where x = ω^j. Expand: (1+x+x^2)^3. Let's compute: (1+x+x^2)^2 = 1 + 2x + 3x^2 + 2x^3 + x^4. Multiply by (1+x+x^2):
+
+(1 + 2x + 3x^2 + 2x^3 + x^4)(1 + x + x^2):
+= 1 + 2x + 3x^2 + 2x^3 + x^4
++ x + 2x^2 + 3x^3 + 2x^4 + x^5
++ x^2 + 2x^3 + 3x^4 + 2x^5 + x^6
+
+Combine: constant 1; x: 2+1=3; x^2: 3+2+1=6; x^3: 2+3+2=7; x^4: 1+2+3=6; x^5: 1+2=3; x^6: 1.
+
+So (1+x+x^2)^3 = 1 + 3x + 6x^2 + 7x^3 + 6x^4 + 3x^5 + x^6.
+
+Evaluate at x = ω^j, j=1..6, and sum over j.
+
+Σ_{j=1}^{6} ω^{jm} = -1 for m not ≡ 0 mod 7, and 6 for m ≡ 0.
+
+Terms: constant 1 contributes Σ_{j=1}^{6} 1 = 6.
+7x^3: 7 Σ_{j=1}^6 ω^{3j} = 7·(-1) = -7 (since 3 ≢ 0 mod 7).
+Others: 3x + 6x^2 + 6x^4 + 3x^5: each gives coefficient times (-1). Sum of coefficients: 3+6+6+3 = 18, times (-1) = -18.
+
+Total: 6 - 7 - 18 = -19.
+
+So N_0 = (1/7)[1000 - 19] = 981/7 = 140.14... Hmm, 981/7 = 140.142..., not integer. Let me recheck.
+
+Hmm, 1000 - 19 = 981. 981/7 = 140.14. Something's off. Let me recheck C(j).
+
+c_r counts: digits 0..9 → residue r mod 7. Digits: 0→0, 1→1, 2→2, 3→3, 4→4, 5→5, 6→6, 7→0, 8→1, 9→2. So c_0 = 2 (digits 0,7), c_1 = 2 (1,8), c_2 = 2 (2,9), c_3=c_4=c_5=c_6=1. Sum = 2+2+2+1+1+1+1 = 10. ✓.
+
+C(j) = Σ_r c_r ω^{jr} = Σ_{r=0}^{6} ω^{jr} + (ω^{j·0} + ω^{j·1} + ω^{j·2}) = 0 + 1 + ω^j + ω^{2j} for j ≠ 0. ✓
+
+Hmm, that's right. Let's just verify: total sum over residues should be 1000. Let's compute N_0, N_1, ..., N_6 to check.
+
+Actually maybe I mis-expanded. Let's recheck (1+x+x^2)^3 with x=1: (1+1+1)^3 = 27. My expansion: 1+3+6+7+6+3+1 = 27 ✓.
+
+Now let's double-check Σ_{j=1}^{6}(1+ω^j+ω^{2j})^3.
+
+Alternatively compute directly using cube roots... Let's just brute forc
+=====
+We need permutations of 1..6 where no two consecutive integers (n, n+1) are adjacent.
+
+Standard result: number of permutations of n elements with no two consecutive integers adjacent: for n=6 it's 309.
+
+Let me verify: sequence A002464 (Hertzsprung's problem): 1, 0, 0, 2, 14, 90, 646, 5242, ... Hmm, wait. A002464: a(1)=1, a(2)=0, a(3)=0, a(4)=2, a(5)=14, a(6)=90, a(7)=646.
+
+Hmm, that's the number of permutations where no two consecutive values are adjacent. Let me double check a(4)=2: permutations of 1,2,3,4 with no two consecutive numbers adjacent. E.g., 2 4 1 3, 3 1 4 2. Yes, 2. And a(5)=14, a(6)=90.
+
+Hmm, but there's another sequence A000255 which counts permutations where consecutive integers... Let me be careful. Actually there are two similar problems:
+- Permutations where |p(i+1) - p(i)| ≠ 1: A002464, values 1, 0, 0, 2, 14, 90, 646.
+- Permutations where each element... A007060?
+
+So answer 90 for n=6.
+
+Let me verify with inclusion-exclusion. Inclusion-exclusion: number of permutations avoiding adjacency of pairs (1,2),(2,3),(3,4),(4,5),(5,6). There are 5 "bad" pairs. Using the standard formula: the number of permutations of [n] in which none of the n-1 pairs of consecutive integers are adjacent equals sum_{k=0}^{n-1} (-1)^k * C(n-1,k) * 2^k * (n-k)!.
+
+Wait, that's the formula for gluing: choosing k pairs to be adjacent, forming blocks. But careful: the pairs form a path graph; choosing k of the 5 edges splits into blocks; the number of arrangements of blocks: if we glue k specific pairs, we get (n-k)! arrangements of blocks times 2^k for orientations — but this overcounts when three consecutive glued edges give blocks of 3 where orientation counted... Actually the standard inclusion-exclusion works: Let A_i be set of permutations where i and i+1 are adjacent. |A_{i1} ∩ ... ∩ A_{ik}| = 2^k (n-k)! — yes, because each glued pair forms a block with 2 orientations, and the blocks (of various sizes, up to a run) can be permuted freely. Hmm, but is that right? If pairs (i,i+1) and (i+1,i+2) are both adjacent, then i, i+1, i+2 must be consecutive in some order forming... Actually adjacency of i&i+1 and i+1&i+2 means these three are consecutive as a block, but the arrangement could be i+1, i, i+1? No. Let's think: if i and i+1 adjacent, and i+1 and i+2 adjacent, then i+1 has both neighbors i and i+2, so the block is i, i+1, i+2 or i+2, i+1, i — 2 orientations, not 4. So 2^k overcounts.
+
+Hmm, so the correct formula: the standard result is that treating each chosen edge as gluing, blocks formed by connected components of the chosen edge set. If we choose a set S of k edges from the path, the components: each maximal run of r consecutive edges forms a block of r+1 elements, with 2 orientations. Total blocks = n - k. So the count = 2^{c(S)} (n-k)! where c(S) = number of connected components (runs) of S.
+
+Inclusion-exclusion: N = sum_{S ⊆ edges} (-1)^{|S|} * 2^{c(S)} * (n - |S|)!.
+
+Let's compute for n=6. Edges e1..e5 (between i and i+1). For subsets of a 
+=====
+The user wants a Python function merge(intervals) that takes a list of pairs [start, end] with start <= end, unsorted, and returns the list of merged intervals sorted by start. Touching intervals (end of one equals start of another) should be merged.
+
+Answer with a single ```python block containing the function (no usage example).
+
+Let me write it cleanly, with documentation in Italian maybe. Should handle non-mutating input, work with lists (returns lists presumably). Let's keep input as given — return list of lists? The input is "coppie [inizio, fine]" — lists. I'll preserve whatever type by using the endpoints; simplest: sort and build new lists. Maybe better to preserve the original objects? Simpler to create new lists. Actually to be flexible, could return lists. I'll note it.
+
+Write:
+
+```python
+def merge(intervals):
+    """..."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda iv: (iv[0], iv[1]))
+    merged = []
+    cur_start, cur_end = ordered[0][0], ordered[0][1]
+    for start, end in ordered[1:]:
+        if start <= cur_end:  # sovrapposti o contigui
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append([cur_start, cur_end])
+            cur_start, cur_end = start, end
+    merged.append([cur_start, cur_end])
+    return merged
+```
+
+Since sorted by start, start >= cur_end always? No — sorted by start, start could be less than cur_end (overlap). start >= cur_start. Touching: start == cur_end -> merged. Good.
+
+Also handle generator input? sorted works with any iterable. `if not intervals` fails on generator; better to materialize: `ivs = sorted(intervals, ...)` then `if not ivs: return []`. That handles generators too.
+
+Let me finalize with docstring and validation maybe. Keep it simple but robust.
+
+Note: input might be tuples; returning lists is fine, but I could return same container. I'll mention in docstring that results are lists. Or better preserve: use type of first element? Overkill. I'll just return lists.
+
+Add optional validation raising ValueError if start > end? Might be nice but not required. I'll add light validation.

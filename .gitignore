@@ -20,3 +20,9 @@ engine/bench/**/__pycache__/
 
 # model weights never go in the repository
 *.gguf
+
+# Nano benchmark dumps (decode routing traces, Qwen4 task results)
+engine/nano/decode_traces.json
+engine/nano/decode_tiers.json
+engine/nano/res_qwen*.json
+engine/nano/__pycache__/

@@ -1081,12 +1081,15 @@ async function lanSection(s) {
 /* The model variant is the engine's, so it applies to every chat; a switch reloads the engine (about a minute). */
 const NO_OVERLAY = "Non disponibile: manca l'overlay uncensored. Indicalo in paddock.ini (uncensored=…) oppure avvia il server con --uncensored FILE.";
 const NO_CYBER = "Non disponibile: manca l'overlay cyber. Indicalo in paddock.ini (cyber=…) oppure avvia il server con --cyber FILE.";
+const NO_NANO = "Non disponibile: manca la cartella dei pesi di Nano. Indicala in paddock.ini (nano=…) oppure avvia il server con --nano CARTELLA.";
 const VARIANTS = () => [
   { v: "normal", s: "Normale", l: "Modello normale", icon: "#i-chip", d: "Qwen4 così com'è, con i suoi filtri." },
   { v: "uncensored", s: "Uncensored", l: "Modello uncensored", icon: "#i-unlock",
     d: st.info && st.info.uncensored_available ? "Risponde senza i filtri del modello." : NO_OVERLAY },
   { v: "cyber", s: "Cyber", l: "Modello cyber", icon: "#i-term",
-    d: st.info && st.info.cyber_available ? "Addestrato su sicurezza informatica e uso di strumenti, senza filtri. Un po' più lento." : NO_CYBER }];
+    d: st.info && st.info.cyber_available ? "Addestrato su sicurezza informatica e uso di strumenti, senza filtri. Un po' più lento." : NO_CYBER },
+  { v: "nano", s: "Nano", l: "Mistral 5 Nano", icon: "#i-chip",
+    d: st.info && st.info.nano_available ? "Altro modello (95B, esperti letti dal disco quando servono): più lento, contesto fino a 8192 token." : NO_NANO }];
 const variantAvailable = (v) => v === "normal" || !!(st.info || {})[v + "_available"];
 function renderVariant() {
   const b = $("o-variant"), i = st.info || {}, cur = VARIANTS().find((x) => x.v === (i.variant || "normal")) || VARIANTS()[0];
@@ -1100,9 +1103,10 @@ $("o-variant").onclick = (e) => menu(e.currentTarget, "Modello · vale per tutte
 async function switchVariant(v) {
   const i = st.info || {};
   if ((i.variant || "normal") === v || st.switching) return;
-  if (!variantAvailable(v)) { toast(v === "cyber" ? NO_CYBER : NO_OVERLAY, 7000); return; }
+  if (!variantAvailable(v)) { toast(v === "cyber" ? NO_CYBER : v === "nano" ? NO_NANO : NO_OVERLAY, 7000); return; }
   if (!confirm(v === "uncensored" ? "Caricare il modello uncensored? Il motore si ricarica (circa un minuto) e poi risponde senza i filtri del modello."
              : v === "cyber" ? "Caricare il modello cyber? Il motore si ricarica (circa un minuto) e poi risponde con la variante addestrata su sicurezza informatica, senza filtri."
+             : v === "nano" ? "Caricare Mistral 5 Nano al posto di Qwen4? Il motore si ricarica (circa un minuto). Nano è più lento (circa 5 token/s) e ha un contesto di 8192 token."
                              : "Tornare al modello normale? Il motore si ricarica (circa un minuto).")) return;
   closeMenu();
   st.switching = true; renderVariant();

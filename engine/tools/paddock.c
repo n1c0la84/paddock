@@ -115,6 +115,7 @@ static HINSTANCE g_inst;
 
 /* ---------- small helpers ---------- */
 static int exists(const wchar_t *p) { DWORD a = GetFileAttributesW(p); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+static int is_dir(const wchar_t *p) { DWORD a = GetFileAttributesW(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 
 static void ini_get(const wchar_t *key, const wchar_t *def, wchar_t *out, DWORD n) {
     wchar_t raw[2048];
@@ -189,6 +190,8 @@ static void first_run_ini(void) {
                 L"uncensored=\n"
                 L"; overlay GGUF of the cybersecurity variant: a third choice of the switch\n"
                 L"cyber=\n"
+                L"; folder of Mistral 5 Nano's official weights (NemoChonk-Nano-95B-A7B): a fourth choice of the switch, in the GUI\n"
+                L"nano=\n"
                 L"; variant loaded at start: normal, uncensored or cyber (the switch remembers the last one)\n"
                 L"variant=normal\n"
                 L"; context size in tokens: 8192, 16384, 32768 or 65536 (the GUI changes it and saves it here)\n"
@@ -252,7 +255,7 @@ static int find_server(wchar_t *out, DWORD n) {
 /* ---------- processes ---------- */
 static void start_server(void) {
     wchar_t py[MAX_PATH], script[MAX_PATH], model[MAX_PATH], ws[MAX_PATH], args[2048], cwd[MAX_PATH];
-    wchar_t unc[MAX_PATH], cyb[MAX_PATH], variant[32], extra[2 * MAX_PATH + 96] = L"", ctxs[32], ctxarg[48] = L"";
+    wchar_t unc[MAX_PATH], cyb[MAX_PATH], nano[MAX_PATH], variant[32], extra[3 * MAX_PATH + 128] = L"", ctxs[32], ctxarg[48] = L"";
     wchar_t ath[16], aef[16], apiarg[96] = L"";
     find_python(py, MAX_PATH);
     if (!find_server(script, MAX_PATH))
@@ -264,6 +267,7 @@ static void start_server(void) {
     ini_get(L"args", L"", args, 2048);
     ini_get(L"uncensored", L"", unc, MAX_PATH);
     ini_get(L"cyber", L"", cyb, MAX_PATH);
+    ini_get(L"nano", L"", nano, MAX_PATH);
     ini_get(L"variant", L"normal", variant, 32);
     ini_get(L"ctx", L"", ctxs, 32);
     if (_wtoi(ctxs) >= 2048) _snwprintf(ctxarg, 48, L"--ctx %d", _wtoi(ctxs));
@@ -273,12 +277,14 @@ static void start_server(void) {
         if (!wcscmp(aef, L"low") || !wcscmp(aef, L"high") || !wcscmp(aef, L"xhigh") || !wcscmp(aef, L"auto"))
             _snwprintf(apiarg, 96, L"--api-thinking %s --api-effort %s", ath, aef);
     {   /* each overlay that exists turns on its variant; the start variant needs its overlay */
-        const int hu = unc[0] && exists(unc), hc = cyb[0] && exists(cyb);
-        const wchar_t *v = (hu && !wcscmp(variant, L"uncensored")) ? L"uncensored" : (hc && !wcscmp(variant, L"cyber")) ? L"cyber" : L"normal";
-        wchar_t a[MAX_PATH + 24] = L"", b[MAX_PATH + 24] = L"";
+        const int hu = unc[0] && exists(unc), hc = cyb[0] && exists(cyb), hn = nano[0] && is_dir(nano);
+        const wchar_t *v = (hu && !wcscmp(variant, L"uncensored")) ? L"uncensored" : (hc && !wcscmp(variant, L"cyber")) ? L"cyber"
+                         : (hn && !wcscmp(variant, L"nano")) ? L"nano" : L"normal";
+        wchar_t a[MAX_PATH + 24] = L"", b[MAX_PATH + 24] = L"", c[MAX_PATH + 24] = L"";
         if (hu) _snwprintf(a, MAX_PATH + 24, L"--uncensored \"%s\"", unc);
         if (hc) _snwprintf(b, MAX_PATH + 24, L"--cyber \"%s\"", cyb);
-        if (hu || hc) _snwprintf(extra, 2 * MAX_PATH + 96, L"%s %s --variant %s", a, b, v);
+        if (hn) _snwprintf(c, MAX_PATH + 24, L"--nano \"%s\"", nano);
+        if (hu || hc || hn) _snwprintf(extra, 3 * MAX_PATH + 128, L"%s %s %s --variant %s", a, b, c, v);
     }
 
     /* the server's folder (engine\py\..) is its working folder: it finds bin\q4e.dll and work\ from there */
