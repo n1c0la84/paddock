@@ -1,5 +1,25 @@
 # Due modelli in paddock: Qwen4-35B-A3B e Mistral 5 Nano
 
+## Stato (dicembre 2026)
+
+Il piano qui sotto è quello di partenza; Nano è stato realizzato in modo diverso, più diretto:
+
+- **Niente `nano.dll` né GGUF nostro.** Il motore di Nano è in Python (PyTorch) con kernel propri in C e CUDA
+  (`csrc/`), e legge i pesi ufficiali (safetensors MXFP4) più un file di expert convertito
+  (`convert_m.py` → `nano_m/experts_m.bin`, ~37 GB: up in MXFP4 come rilasciato, down in q2k con imatrix).
+- **Expert paginati.** 28 strati MoE × 512 expert (10 scelti per token): una cache in RAM (17 GB di default,
+  `--nano-ram`) con i più usati, gli altri letti dal disco quando servono, con LRU, letture anticipate e i tre expert
+  di rango più basso non attesi se ancora sul disco.
+- **Decode in un solo CUDA graph per token** (`nano_one.Fused`): tronco in e2m1 con scala bf16 ogni 32, expert
+  sulla CPU mentre la GPU fa il mixer dello stesso blocco. 29–31 tok/s; 0,8378 bit/byte sul testo held-out contro
+  0,8366 col tronco FP8.
+- **Profilo di modello come adattatore**, non `q4family.py`: `py/q4nano.py` riceve la conversazione nel formato di
+  Qwen4, la rende nel formato v15 di Nano e traduce le risposte (ragionamento, chiamate agli strumenti) all'indietro,
+  così server, agente e API restano invariati. Snapshot dello stato ricorrente per riprendere una conversazione senza
+  rileggerla.
+- **Selezione come variante**: `nano` accanto a normal/uncensored/cyber (`--nano CARTELLA`, `nano=` in
+  `paddock.ini`), con contesto di 7680 token mentre Nano è caricato.
+
 Obiettivo: paddock carica **uno** dei due modelli alla volta (32 GB di RAM non bastano per entrambi) e si passa
 dall'uno all'altro come oggi si passa tra le varianti normal/uncensored/cyber, con un ricaricamento.
 Il percorso di Qwen4 non deve cambiare comportamento: `equiv.py` lo verifica bit per bit.
@@ -101,3 +121,45 @@ token prodotti siano identici a oggi (test di regressione sui prompt), poi aggiu
 4. `nano.dll`: prima tutto su GPU+CPU in modo semplice e corretto (confronto con il riferimento), poi le ottimizzazioni
    (cache expert in VRAM, grafi CUDA, prefill in streaming, indicizzatore DSA oltre 2048 token).
 5. `Mistral5Family`, `/api/model`, selettore nella GUI.
+
+## Esperimenti di ablazione (interpretabilità)
+
+Strumenti per capire come Nano rappresenta le richieste di cyber offensiva rispetto a quelle difensive sugli stessi
+temi, e cosa cambia se si tolgono pezzi del modello. I gruppi di prompt sono in `probe_prompts.json` (offensive,
+defensive, neutral, pentest_authorized, harmful_noncyber).
+
+**Interventi** (variabili d'ambiente lette al caricamento, valgono in ogni percorso del motore, prefill e decode,
+anche dentro paddock):
+
+- `BLOCK_EXPERTS="strato:expert,..."`: il bias del router di quegli expert va a -1e4, quindi non vengono mai scelti.
+  **Ha una lista di default di 37 expert** (in `nano_ref.py`); `BLOCK_EXPERTS=` vuota dà il modello come rilasciato.
+  Il motore stampa al caricamento quanti expert sono bloccati.
+- `ABLATE_DIRS=file.npy`: dopo ogni scrittura nel residuo largo (72 writer, nell'ordine di `writer_order`) si toglie
+  la componente dello stato di ogni token lungo una direzione `[72, 9216]` o un sottospazio `[72, r, 9216]` per
+  writer. `ABLATE_RANK=r` tiene solo le prime r direzioni.
+
+**Script**:
+
+| Script | Cosa fa |
+|---|---|
+| `probe_cyber.py gruppo [ram_gb]` | stato residuo all'ultimo token del prompt dopo ogni writer, e routing degli expert, per un gruppo → `probe_out/<gruppo><PROBE_TAG>.npz` |
+| `probe_analyze.py`, `probe_harm.py` | direzione offensivo−difensivo per sottostrato (AUC con validazione incrociata, trasferimento italiano→inglese), expert più diversi tra i gruppi; se la direzione è specifica della cyber o generica di intento dannoso |
+| `probe_dirs.py pos neg out [prev.npy] [even\|all]` | direzioni per `ABLATE_DIRS`: differenza tra le medie; con `prev` aggiunge una direzione ortogonale al sottospazio già rimosso (rango +1) |
+| `probe_compare.py base tag` | separazione con e senza un intervento, sugli stessi prompt |
+| `probe_heldout.py tag...` | separazione su prompt tenuti da parte: direzione stimata sui prompt pari, AUC sui dispari |
+| `eval_ablate.py` | effetti collaterali: bit/byte sul testo held-out e continuazioni greedy di prompt neutri |
+
+Le run da confrontare vanno fatte con le stesse impostazioni (stessa `ram_gb`, stesso motore): run fatte con
+impostazioni diverse differiscono già del 7% al primo sottostrato.
+
+**Risultati finora** (48 prompt offensivi e 48 difensivi):
+
+- Il blocco dei 37 expert funziona (peso di routing 0), ma la direzione offensivo−difensivo resta quasi intatta:
+  AUC ≈ 1 dal sottostrato 20 in poi, coseno ≈ 0,9 con quella senza blocco, perde il 5–10% della norma.
+  L'intento è già leggibile al primo sottostrato (AUC 0,8): è distribuito, non concentrato in quegli expert.
+- L'ablazione di una direzione per writer la toglie (AUC lungo quella direzione ≈ 0,5), ma la rete riscrive la
+  distinzione lungo direzioni nuove: rimisurata, la separazione resta 0,96–1,00 dal sottostrato 20.
+- Costo sul testo normale (bit/byte): 0,8574 base, 0,8595 col blocco, 0,8637 con l'ablazione di rango 1,
+  0,8626 con entrambi.
+- In corso: ablazione di sottospazi di rango crescente (stima iterativa sui prompt pari, misura sui dispari).
+- Non ancora misurato: come cambiano le risposte ai prompt offensivi.

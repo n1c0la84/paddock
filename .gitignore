@@ -26,3 +26,6 @@ engine/nano/decode_traces.json
 engine/nano/decode_tiers.json
 engine/nano/res_qwen*.json
 engine/nano/__pycache__/
+
+# Nano interpretability probes: activation dumps (~1 GB)
+engine/nano/probe_out/

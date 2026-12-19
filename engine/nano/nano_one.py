@@ -293,7 +293,11 @@ class Fused(One):
 
     def _wr(self, prefix, U):
         wr, ret = self.ww[prefix]
-        _ck(_G.nano_write(self.fb["S"].data_ptr(), U.data_ptr(), wr.data_ptr(), ret.data_ptr(), self.m.ns, 3072, self._st()), "write")
+        S = self.fb["S"]
+        _ck(_G.nano_write(S.data_ptr(), U.data_ptr(), wr.data_ptr(), ret.data_ptr(), self.m.ns, 3072, self._st()), "write")
+        Q = self.abl_dir(prefix, S)
+        if Q is not None:                       # directional ablation (R.ABLATE_DIRS), captured into the graph
+            S.sub_((Q @ S) @ Q)
 
     def _gdp(self, i):
         m, b, a = self.m, self.fb, f"layers.{i}.attention."

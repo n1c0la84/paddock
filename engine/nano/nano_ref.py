@@ -65,6 +65,86 @@ class Tekken:
 
 # ------------------------------------------------------------------ weights
 
+
+def _blocked(s):
+    """'layer:expert,...' -> {layer: {expert, ...}}; BLOCK_EXPERTS="" in the environment turns the block off."""
+    b = {}
+    for it in filter(None, (x.strip() for x in s.split(","))):
+        L, e = map(int, it.split(":"))
+        b.setdefault(L, set()).add(e)
+    return b
+
+
+# routed experts that never get chosen (their router bias goes to -1e4 at load)
+BLOCKED = _blocked(os.environ.get("BLOCK_EXPERTS",
+    "7:234,16:448,21:469,23:19,25:322,27:33,27:88,30:350,30:366,32:286,32:319,32:409,32:498,34:293,36:12,36:27,"
+    "36:70,36:145,36:271,39:97,39:260,41:163,41:277,41:373,41:477,43:96,43:242,43:493,45:321,48:162,50:485,52:13,"
+    "52:372,54:77,57:59,61:482,66:60"))
+
+
+def writer_order(blocks):
+    """The residual writers in the order a token goes through them (the order of probe_cyber.py's records)."""
+    out = []
+    for i, kind, jj, fk in blocks:
+        j = i if fk == "E" else jj
+        out.append(f"layers.{i}.attention_connection.writer")
+        if j is not None:
+            out.append(f"layers.{j}.ffn_connection.writer")
+    return out
+
+
+# directional ablation: ABLATE_DIRS=path.npy (probe_dirs.py), per writer one direction [n_writers, ns*C] or a subspace
+# [n_writers, r, ns*C] (all-zero rows are ignored); after every write the component of each token's wide residual state
+# in that writer's subspace is removed. ABLATE_RANK=r keeps only the first r directions of each writer.
+ABLATE_DIRS = os.environ.get("ABLATE_DIRS", "")
+ABLATE_RANK = int(os.environ.get("ABLATE_RANK", "0"))
+
+
+def ortho(D):
+    """[r, n] -> orthonormal basis [r', n] of the span of the non-zero rows, in their order (Gram-Schmidt, twice)."""
+    out = []
+    for v in D.double():
+        for _ in range(2):
+            for q in out:
+                v = v - (v @ q) * q
+        n = v.norm()
+        if n > 1e-6 * max(1.0, float(D.double().norm(dim=1).max())):
+            out.append(v / n)
+    return torch.stack(out).float() if out else D.new_zeros(0, D.shape[1])
+
+
+def load_dirs(path, n_writers):
+    """The file as [n_writers, r, n] float32."""
+    D = torch.from_numpy(np.load(path)).float()
+    if D.dim() == 2:
+        D = D[:, None]
+    if D.shape[0] != n_writers:
+        raise ValueError(f"{path}: directions for {D.shape[0]} writers, the model has {n_writers}")
+    return D
+
+
+def ablate_dirs(blocks):
+    """{writer prefix: orthonormal basis Q [r, ns*C] float32 on the CPU}, empty when ABLATE_DIRS is not set."""
+    if not ABLATE_DIRS:
+        return {}
+    names = writer_order(blocks)
+    D = load_dirs(ABLATE_DIRS, len(names))
+    if ABLATE_RANK:
+        D = D[:, :ABLATE_RANK]
+    out = {}
+    for n, d in zip(names, D):
+        q = ortho(d)
+        if len(q):
+            out[n] = q
+    return out
+
+
+def ablate(S, Q):
+    """S [..., ns, C] without its component in the subspace of the orthonormal rows of Q [r, ns*C]."""
+    f = S.reshape(*S.shape[:-2], -1)
+    return (f - (f @ Q.T) @ Q).reshape(S.shape)
+
+
 _E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
 
 
@@ -94,10 +174,16 @@ class Weights:
         buf, dt, sh = self.raw(name)
         if dt == "BF16":
             u = torch.from_numpy(np.frombuffer(buf, dtype=np.uint16).astype(np.int32) << 16)
-            return u.view(torch.float32).reshape(sh)
-        if dt == "F32":
-            return torch.from_numpy(np.frombuffer(buf, dtype=np.float32).copy()).reshape(sh)
-        raise ValueError(f"{name}: {dt}")
+            t = u.view(torch.float32).reshape(sh)
+        elif dt == "F32":
+            t = torch.from_numpy(np.frombuffer(buf, dtype=np.float32).copy()).reshape(sh)
+        else:
+            raise ValueError(f"{name}: {dt}")
+        if name.endswith(".router_biases"):
+            ex = BLOCKED.get(int(name.split(".")[1]))
+            if ex:                       # every router picks topk(sigmoid + bias): these never get chosen
+                t[list(ex)] = -1e4
+        return t
 
     def mxfp4(self, name):
         """[rows, cols/2] E2M1 pairs (low nibble first) + [rows, cols/32] E8M0 scales -> [rows, cols] float32."""
@@ -158,7 +244,11 @@ class Nano:
     def write(self, S, U, prefix):
         wr = 2 * torch.sigmoid(self.t(prefix + ".write_logit"))
         ret = 1 - self.max_forget * torch.sigmoid(-self.t(prefix + ".discount.retention_logit"))
-        return S * ret[None, :, None] + U[:, None, :] * wr[None, :, None]
+        S = S * ret[None, :, None] + U[:, None, :] * wr[None, :, None]
+        if not hasattr(self, "_abl"):
+            self._abl = ablate_dirs(self.blocks)
+        Q = self._abl.get(prefix)
+        return S if Q is None else ablate(S, Q.to(S.device, S.dtype))
 
     def gdp(self, x, L):
         T, H, K, V, N = x.shape[0], self.gH, self.gK, self.gV, self.gN

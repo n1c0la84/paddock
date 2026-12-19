@@ -57,6 +57,9 @@ class NanoEngine:
             self.g.lib.nano_set_skip(7)      # the three lowest-ranked experts are not waited for when still on the disk
         if verbose:
             print("nano: " + msg, flush=True)
+            nb = sum(map(len, R.BLOCKED.values()))
+            print("nano: %d esperti bloccati su %d layer (BLOCK_EXPERTS)" % (nb, len(R.BLOCKED)) if nb else
+                  "nano: nessun esperto bloccato", flush=True)
         self.ctx = self.g.max_pos
         self.hist = []            # Qwen ids, as q4server's Engine keeps them
         self.pending = []         # Qwen ids translated from Nano's output, not handed out yet

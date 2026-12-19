@@ -162,7 +162,25 @@ class Gen:
     def write(self, S, U, prefix):
         wr = 2 * torch.sigmoid(self.g(prefix + ".write_logit"))
         ret = 1 - self.m.max_forget * torch.sigmoid(-self.g(prefix + ".discount.retention_logit"))
-        return S * ret[None, :, None] + U[:, None, :] * wr[None, :, None]
+        S = S * ret[None, :, None] + U[:, None, :] * wr[None, :, None]
+        d = self.abl_dir(prefix, S)
+        return S if d is None else R.ablate(S, d)
+
+    def abl_dir(self, prefix, S):
+        """This writer's ablation basis Q [r, ns*C] (R.ABLATE_DIRS) on S's device and dtype, or None."""
+        c = self.__dict__.get("_ablc")
+        if c is None:
+            c = self._ablc = {"src": R.ablate_dirs(self.m.blocks)}
+        if not c["src"]:
+            return None
+        k = (prefix, S.device, S.dtype)
+        d = c.get(k)
+        if d is None:
+            d = c["src"].get(prefix)
+            if d is None:
+                return None
+            d = c[k] = d.to(S.device, S.dtype)
+        return d
 
     def norm(self, x, name):
         return R.rmsnorm(x, self.g(name), self.m.eps)
