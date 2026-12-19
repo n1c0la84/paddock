@@ -1214,7 +1214,7 @@ def main():
     ap.add_argument("--nano", default=None,
                     help="folder of Mistral 5 Nano's official weights (NemoChonk-Nano-95B-A7B): serves Nano instead of "
                          "Qwen4 (-m still names the Qwen4 GGUF: its tokenizer is the server's internal format)")
-    ap.add_argument("--nano-ram", type=float, default=15.5, help="GB of RAM for Nano's paged expert cache")
+    ap.add_argument("--nano-ram", type=float, default=17.0, help="GB of RAM for Nano's paged expert cache")
     ap.add_argument("--nano-gpu-experts", type=int, default=0, help="Nano experts per layer kept in VRAM (0: VRAM left free)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()

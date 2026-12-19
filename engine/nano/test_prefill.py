@@ -1,0 +1,21 @@
+"""Prefill of a long prompt (~2200 tokens) with the paddock configuration, then a few decoded tokens: time and VRAM."""
+import os, sys, time, torch, nano_ref as R, nano_gen as G, nano_fast as NF, nano_one as NO
+tok = R.Tekken(NF.D + r"\tekken.json")
+g = NO.Fused(threads=12, mexp=os.environ.get("MEXP"), max_pos=8192)
+print(g.prepare(gpu_experts=int(os.environ.get("GPUX", "16")), ram_gb=float(sys.argv[1])), flush=True)
+txt = open("calib.txt", encoding="utf-8").read()[:7000]
+ids = G.chat_ids(tok, "Riassumi in tre frasi questo testo:\n\n" + txt)
+t0 = time.time(); lg = g.feed(ids); torch.cuda.synchronize()
+print(f"esperti in VRAM dopo il prefill: {getattr(g, 'gx_now', '-')}; prefill di {len(ids)} token in {time.time() - t0:.1f} s; VRAM max {torch.cuda.max_memory_allocated() / 2**30:.2f} GB, libera {torch.cuda.mem_get_info()[0] / 2**30:.2f} GB", flush=True)
+t0 = time.time()
+for _ in range(40): lg = g.step([int(lg.argmax())])
+print(f"decode {40 / (time.time() - t0):.1f} tok/s; VRAM libera {torch.cuda.mem_get_info()[0] / 2**30:.2f} GB", flush=True)
+t0 = time.time()
+for _ in range(120): lg = g.step([int(lg.argmax())])
+print(f"decode, altri 120 token: {120 / (time.time() - t0):.1f} tok/s", flush=True)
+g.reset(); torch.cuda.empty_cache()
+lg = g.feed(G.chat_ids(tok, "Scrivi una poesia sul mare."))
+print(f"nuova conversazione: esperti in VRAM {g.gx_now}, VRAM libera {torch.cuda.mem_get_info()[0] / 2**30:.2f} GB", flush=True)
+t0 = time.time()
+for _ in range(120): lg = g.step([int(lg.argmax())])
+print(f"decode 120 token: {120 / (time.time() - t0):.1f} tok/s", flush=True)

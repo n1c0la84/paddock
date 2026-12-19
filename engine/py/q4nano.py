@@ -16,7 +16,13 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 NANO = os.path.join(HERE, "..", "nano")
 sys.path.insert(0, NANO)
+os.environ.setdefault("NANO_CORES", "3")                   # the CPU experts on the P cores and their second threads
+# the trunk in e2m1 with a bf16 scale per 32 (GEMV against int8 x, dp4a), except w2 which stays FP8: no measurable loss
+os.environ.setdefault("GRID", "fp4")
+os.environ.setdefault("TRUNK4", "all")
+os.environ.setdefault("TRUNK4X", "w2.weight")
 import nano_ref as R, nano_gen as G, nano_graph as NG      # noqa: E402
+import nano_one as NO                                       # noqa: E402
 
 import q4agent                                              # noqa: E402
 
@@ -37,8 +43,18 @@ class NanoEngine:
         sp = self.tk.special
         self.S = sp
         self._bpe_cache = {}
-        self.g = NG.Graphed(nano_dir, max_pos=8192)
+        # DS4's expert recipe (convert_m.py: up MXFP4 as released, down q2k with imatrix) when converted, decoded with one
+        # CUDA graph per token (nano_one.Fused); else the official files through the older engine
+        mexp = os.path.join(os.path.dirname(os.path.abspath(nano_dir)), "nano_m")
+        if os.path.exists(os.path.join(mexp, "experts_m.json")):
+            self.g = NO.Fused(nano_dir, max_pos=8192, threads=12, mexp=mexp)
+            # experts in VRAM (--nano-gpu-experts) gain ~1 ms now that the CPU runs during the mixers, and take the VRAM
+            # a long context needs: none by default
+        else:
+            self.g = NG.Graphed(nano_dir, max_pos=8192)
         msg = self.g.prepare(gpu_experts=gpu_experts, ram_gb=ram_gb)
+        if hasattr(self.g.lib, "nano_set_skip"):
+            self.g.lib.nano_set_skip(7)      # the three lowest-ranked experts are not waited for when still on the disk
         if verbose:
             print("nano: " + msg, flush=True)
         self.ctx = self.g.max_pos
@@ -129,8 +145,19 @@ class NanoEngine:
         t0 = time.time()
         lg = self.g.step([self._next])
         self.nhist.append(self._next)
-        self.t_dec += time.time() - t0
-        return self._advance(lg)
+        t1 = time.time()
+        self.t_dec += t1 - t0
+        r = self._advance(lg)
+        # every 200 steps: the engine's time against the wall time between steps (server, adapter, sampling)
+        w = self._wall = getattr(self, "_wall", [0, 0.0, 0.0, None, 0.0])
+        if w[3] is not None:
+            w[0] += 1; w[1] += t1 - t0; w[2] += t0 - w[3]; w[4] += time.time() - t1
+        w[3] = time.time()
+        if w[0] >= 200:
+            print("nano: decode %.1f ms/token nel motore, %.1f campionamento e traduzione, %.1f fuori dall'adattatore" % (
+                w[1] / w[0] * 1e3, w[4] / w[0] * 1e3, w[2] / w[0] * 1e3), flush=True)
+            w[:] = [0, 0.0, 0.0, w[3], 0.0]
+        return r
 
     def _advance(self, lg):
         """Samples Nano tokens until their translation gives at least one Qwen id; returns the first."""

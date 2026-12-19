@@ -17,6 +17,87 @@ DLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nan
 P = ctypes.POINTER(ctypes.c_void_p)
 
 
+E2M1 = [0, .5, 1, 1.5, 2, 3, 4, 6]
+
+
+def fp4_pack(q):
+    """FP8 values that are e2m1 levels -> codes (level index | sign << 3), the even column in the low nibble."""
+    f = q.float()
+    lv = torch.tensor(E2M1, device=f.device)
+    c = (f.abs()[..., None] - lv).abs().argmin(-1).to(torch.uint8) | ((f < 0).to(torch.uint8) << 3)
+    return (c[:, 0::2] | (c[:, 1::2] << 4)).contiguous()
+
+
+def _t4x(name):
+    """TRUNK4X: comma-separated name parts kept in FP8."""
+    return any(p and p in name for p in os.environ.get("TRUNK4X", "").split(","))
+
+
+def _fp4_entry(q, sc, name=""):
+    """("fp4", codes, scales, seg, y): seg is the one-matrix descriptor of the GEMV kernel (type 3) writing into y,
+    made here so that a single-row product needs no allocation while a CUDA graph is captured."""
+    p = fp4_pack(q)
+    y = torch.empty(p.shape[0], device=p.device)
+    # type 3 (x as int8 per 32) except where x is the relu^2 activation (w2: heavy tails), which keeps x in float
+    typ = 5 if sc.shape[1] * 16 == p.shape[1] * 2 else 2 if os.environ.get("NANO_FP4X8") == "0" else 3
+    seg = torch.tensor([[p.data_ptr(), sc.data_ptr(), y.data_ptr(), 0, p.shape[0] | (typ << 32)]], dtype=torch.int64, device=p.device)
+    return ("fp4", p, sc, seg, y)
+
+
+def fp4_unpack(p, s, dtype=torch.float32):
+    if p.is_cuda:                          # one kernel, no index tensors (the prefill does this for every matrix)
+        out = torch.empty(p.shape[0], p.shape[1] * 2, dtype=torch.bfloat16, device=p.device)
+        L = fp8gemv._L
+        L.nano_fp4_dequant.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_longlong, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        if L.nano_fp4_dequant(p.data_ptr(), s.data_ptr(), out.data_ptr(), p.shape[0], p.shape[1] * 2,
+                              p.shape[1] * 2 // s.shape[1], torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("nano_fp4_dequant")
+        return out if dtype == torch.bfloat16 else out.to(dtype)
+    lut = torch.tensor(E2M1 + [-v for v in E2M1], device=p.device, dtype=dtype)
+    c = torch.stack([p & 15, p >> 4], -1).reshape(p.shape[0], -1).long()
+    bs = c.shape[1] // s.shape[1]
+    return (lut[c].reshape(p.shape[0], -1, bs) * s.to(dtype)[:, :, None]).reshape(p.shape[0], -1)
+
+
+def _b16(name):
+    """T4B16: comma-separated name parts quantized with a scale per 16 values (kernel type 5) instead of per 32."""
+    return any(p and p in name for p in os.environ.get("T4B16", "w2.weight").split(","))
+
+
+def _q4_as_fp8(x, imp=None, bs=32):
+    """4-bit trunk test: per 32 values an integer grid -8..7 (or e2m1 with GRID=fp4) times a bf16 scale chosen by a
+    small search against the squared error, stored as FP8 values that are exactly those levels."""
+    if bs != x.shape[2]:
+        x = x.reshape(x.shape[0], -1, bs)
+    grid = os.environ.get("GRID", "int")
+    lv = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device=x.device) if grid == "fp4" else None
+    am = x.abs().amax(2, keepdim=True).clamp_min(1e-30)
+    best, berr = None, None
+    top = 6.0 if lv is not None else 7.0
+    if imp is not None:                   # imatrix weights, regularized: relative importance + 1
+        imp = imp.to(x.device).float()
+        wt = (imp / imp.mean().clamp_min(1e-20) + 1.0).reshape(1, -1, bs)
+    else:
+        wt = None
+    fs = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 1.05, 1.1)
+    for f in fs:
+        sb = (am * f / top).to(torch.bfloat16).float()
+        y = x / sb
+        if lv is None:
+            q = y.round().clamp(-8, 7)
+        else:
+            a = y.abs().clamp(max=6)
+            q = lv[(a[..., None] - lv).abs().argmin(-1)] * y.sign()
+        d2 = (q * sb - x) ** 2
+        err = (d2 if wt is None else d2 * wt).sum(2, keepdim=True)
+        if best is None:
+            best, berr, bs = q, err, sb
+        else:
+            m = err < berr
+            best = torch.where(m, q, best); bs = torch.where(m, sb, bs); berr = torch.minimum(err, berr)
+    return best.reshape(x.shape[0], -1).to(torch.float8_e4m3fn), bs[..., 0].to(torch.bfloat16)
+
+
 class Exp(list):
     """The 4 arrays of an expert read from the SSD; .buf is its pooled buffer."""
 
@@ -87,6 +168,13 @@ class Fast(G.Gen):
         self.t_cpu = self.t_ssd = self.t_wait = 0.0
         self.multi_max = 64                      # chunks up to this many tokens go through the paged cache
 
+    def _imp(self, name):
+        """The trunk imatrix (imatrix_trunk.py) of this matrix's input, if one was made next to the expert files."""
+        if not hasattr(self, "_imat"):
+            fn = os.path.join(getattr(self, "mexp", None) or "", "imatrix_trunk.pt")
+            self._imat = torch.load(fn) if getattr(self, "mexp", None) and os.path.exists(fn) and os.environ.get("IMAT") == "1" else {}
+        return self._imat.get(name)
+
     # trunk: the bf16 matrices without a checkpoint qscale also as FP8 with our own per-32 scales (VRAM)
     def _entry(self, name):
         e = self.W.get(name)
@@ -97,12 +185,40 @@ class Fast(G.Gen):
             t = self.w.f32(name)
             if t.dim() == 2 and t.numel() > 1 << 20 and t.shape[1] % 32 == 0 and "gate.weight" not in name:
                 x = t.reshape(t.shape[0], -1, 32)
+                t4 = os.environ.get("TRUNK4", "")
+                if t4 and name != "output.weight" and (t4 == "all" or name.split(".")[-2] in t4.split(",")) and not _t4x(name):
+                    imp = self._imp(name)
+                    parts = [_q4_as_fp8(x[r:r + 1024].to(self.dev), imp, 16 if _b16(name) else 32) for r in range(0, x.shape[0], 1024)]
+                    q = torch.cat([p[0] for p in parts]).reshape(t.shape)
+                    sc = torch.cat([p[1] for p in parts])
+                    if os.environ.get("FP4SIM"):
+                        e = ("fp8", q, sc)
+                    else:                      # packed e2m1 codes, two per byte, read by the GEMV kernel's type 2
+                        e = _fp4_entry(q, sc, name)
+                    self.W[name] = e
+                    return e
                 s = (x.abs().amax(2) / 448).clamp_min(1e-30)
-                q8 = (x / s[:, :, None]).clamp(-448, 448).reshape(t.shape).to(torch.float8_e4m3fn)
+                # the scale in bf16 (2 bytes per 32 values instead of 4: 6% less to read per token), rounded up so
+                # that no value passes 448, and the FP8 values made against that rounded scale
+                sb = s.to(torch.bfloat16)
+                sb = torch.where(sb.float() < s, torch.nextafter(sb, torch.full_like(sb, float("inf"))), sb)
+                s = sb
+                q8 = (x / s.float()[:, :, None]).clamp(-448, 448).reshape(t.shape).to(torch.float8_e4m3fn)
                 e = ("fp8", q8.to(self.dev), s.to(self.dev))
                 self.W[name] = e
                 return e
-        return super()._entry(name)
+        e = super()._entry(name)
+        t4 = os.environ.get("TRUNK4", "")
+        if (e[0] == "fp8" and t4 and os.environ.get("TRUNK4Q", "1") != "0" and name != "output.weight"
+                and (t4 == "all" or name.split(".")[-2] in t4.split(",")) and e[1].shape[1] % 32 == 0 and not _t4x(name)):
+            # the checkpoint's own FP8 matrices too: dequantized with their scales, then the same e2m1 search
+            x = e[1].reshape(e[1].shape[0], -1, 32)
+            imp = self._imp(name)
+            parts = [_q4_as_fp8(x[r:r + 1024].float() * e[2][r:r + 1024].float()[:, :, None], imp, 16 if _b16(name) else 32) for r in range(0, x.shape[0], 1024)]
+            q = torch.cat([p[0] for p in parts]); sc = torch.cat([p[1] for p in parts])
+            e = ("fp8", q, sc) if os.environ.get("FP4SIM") else _fp4_entry(q, sc, name)
+            self.W[name] = e
+        return e
 
     def _raw(self, name):
         fn, a, b, dt, sh = self.w.map[name]
@@ -295,7 +411,8 @@ class Fast(G.Gen):
                     continue
                 p = self.lib.nano_io_where(L, e) if getattr(self, "io", False) else None
                 if p:
-                    ram.append((e, 0, [p, p + 1572864, p + 1671168, p + 3244032]))
+                    w2q = 1032192 if self.exp_fmt & 1 else 1671168
+                    ram.append((e, self.exp_fmt, [p, p + (w2q if self.exp_fmt & 1 else 1572864), p + w2q, p + (self.exp_bytes if self.exp_fmt & 2 else 3244032)]))
                 else:
                     cold.append(e)
         else:
@@ -474,7 +591,8 @@ class Fast(G.Gen):
         lg = self.mm(h, "output.weight").float().cpu()                           # output head on the GPU, bf16
         return lg if all_logits else lg[0]
 
-    def feed(self, ids, chunk=400):
+    def feed(self, ids, chunk=None):
+        chunk = chunk or int(os.environ.get("NANO_PCHUNK", "400"))
         lg = None
         for i in range(0, len(ids), chunk):
             lg = self.step(ids[i:i + chunk])

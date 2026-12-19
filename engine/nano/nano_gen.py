@@ -50,6 +50,9 @@ class Gen:
         if e[0] == "fp8":
             q8, s = e[1], e[2]
             W = (q8.to(torch.bfloat16).reshape(q8.shape[0], -1, 32) * s.to(torch.bfloat16)[:, :, None]).reshape(q8.shape)
+        elif e[0] == "fp4":
+            import nano_fast
+            W = nano_fast.fp4_unpack(e[1], e[2], torch.bfloat16)
         else:
             W = e[1]
         return (x.to(torch.bfloat16) @ W.T).float()
@@ -60,6 +63,9 @@ class Gen:
         if e[0] == "fp8":
             q8, s = e[1], e[2]
             return (q8.float().reshape(q8.shape[0], -1, 32) * s[:, :, None]).reshape(q8.shape)
+        if e[0] == "fp4":
+            import nano_fast
+            return nano_fast.fp4_unpack(e[1], e[2])
         return e[1].float()
 
     def _entry(self, name):
@@ -122,6 +128,9 @@ class Gen:
         """Simulated requantization of decoded expert weights (self.quant: None, f(W) or f(W, importance of the
         input columns) when self.imp holds {(layer, 0 for w1 / 1 for w2): mean square of the input})."""
         if self.quant is None:
+            return W
+        qw = os.environ.get("QWHICH")                  # "1": only w2 (down), "0": only w1 (up); default both
+        if qw is not None and which is not None and str(which) not in qw:
             return W
         if self.imp is not None and (L, which) in self.imp:
             return self.quant(W, self.imp[(L, which)])
@@ -309,9 +318,12 @@ class Gen:
 
 def sample(logits, gen, temp=1.0, min_p=0.005):
     """Mistral's recommended sampling for Nano: temperature 1.0, top-p 1.0, min-p 0.005."""
-    p = torch.softmax(logits / temp, -1)
-    p = torch.where(p >= min_p * p.max(), p, torch.zeros_like(p))
-    return int(torch.multinomial(p / p.sum(), 1, generator=gen))
+    # p >= min_p * max(p)  <=>  logit >= max(logit) + temp * ln(min_p): the same tokens and, renormalized over them,
+    # the same probabilities, without a softmax over the whole vocabulary (7.7 ms -> well under 1 ms per token)
+    lg = logits.reshape(-1).float()
+    idx = torch.nonzero(lg >= lg.max() + temp * math.log(min_p)).reshape(-1)
+    p = torch.softmax(lg[idx] / temp, -1)
+    return int(idx[torch.multinomial(p, 1, generator=gen)])
 
 
 def chat_ids(tok, user, effort="high"):

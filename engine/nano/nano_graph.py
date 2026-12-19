@@ -14,6 +14,7 @@ class Graphed(NF.Fast):
     def __init__(self, *a, max_pos=4096, **k):
         k.setdefault("max_tokens", 1024)
         k.setdefault("pd", None)                       # paged experts (csrc/nano_io.c), no converted files
+        self.mexp = k.pop("mexp", None)                # folder of experts_m.bin (convert_m.py), else the official files
         super().__init__(*a, **k)
         self.max_pos = max_pos
         self.graphs = None
@@ -28,10 +29,15 @@ class Graphed(NF.Fast):
         if x.shape[0] == 1:
             e = self._entry(name)
             if e[0] == "fp8":
-                if e[2].dtype != torch.float32 or not e[1].is_contiguous():
-                    e = (e[0], e[1].contiguous(), e[2].float().contiguous())
+                if e[2].dtype != torch.bfloat16 or not e[1].is_contiguous() or not e[2].is_contiguous():
+                    e = (e[0], e[1].contiguous(), e[2].to(torch.bfloat16).contiguous())
                     self.W[name] = e
                 return fp8gemv.gemv(x, e[1], e[2])
+            if e[0] == "fp4":
+                xc = x.float().contiguous()
+                fp8gemv._L.nano_gemv_multi(xc.data_ptr(), xc.shape[1], e[3].data_ptr(), 1, e[1].shape[0], 0, 1.0, None, 1e-6,
+                                           torch.cuda.current_stream().cuda_stream)
+                return e[4].view(1, -1)
         return super().mm(x, name)
 
     def _mass(self, stats="calib_stats_big.json"):
@@ -101,6 +107,7 @@ class Graphed(NF.Fast):
         routes to most; the experts in VRAM are skipped."""
         import ctypes
         L_ = self.lib
+        L_.nano_io_layout.argtypes = [ctypes.c_int, ctypes.c_int]
         L_.nano_io_init.argtypes = [ctypes.POINTER(ctypes.c_wchar_p), ctypes.c_int, ctypes.c_int]
         L_.nano_io_set.argtypes = [ctypes.c_int] * 4 + [ctypes.c_int64]
         L_.nano_io_fill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
@@ -109,15 +116,30 @@ class Graphed(NF.Fast):
         L_.nano_io_stats.argtypes = [ctypes.c_void_p]
         L_.nano_layer.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_float]
         L_.nano_layer_multi.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 4 + [ctypes.c_float]
-        fns = sorted({v[0] for v in self.w.map.values()})
-        arr = (ctypes.c_wchar_p * len(fns))(*[os.path.join(self.dir, f) for f in fns])
-        n = int(ram_gb * 2**30 / (3342336 + 8192))
+        mx = getattr(self, "mexp", None)       # experts_m.bin (convert_m.py): w1 MXFP4, w2 q2k
+        if mx:
+            import json
+            meta = json.load(open(os.path.join(mx, "experts_m.json")))
+            self.exp_bytes, self.exp_fmt = meta["exp_bytes"], meta.get("fmt", 2)
+            fns = [os.path.join(mx, meta.get("file", "experts_m.bin"))]
+        else:
+            self.exp_bytes, self.exp_fmt = 3342336, 0
+            fns = [os.path.join(self.dir, f) for f in sorted({v[0] for v in self.w.map.values()})]
+        L_.nano_io_layout(self.exp_bytes, self.exp_fmt)
+        arr = (ctypes.c_wchar_p * len(fns))(*fns)
+        self.io_ent = {}
+        n = int(ram_gb * 2**30 / (self.exp_bytes + 8192))
         if L_.nano_io_init(arr, len(fns), n):
             raise OSError("nano_io_init")
         self.io_slots = L_.nano_io_slots()
         for (L, e) in self.tab:
-            fn, a0 = self.w.map[f"layers.{L}.experts.{e}.w1.weight"][:2]
-            L_.nano_io_set(L, e, 1 if e in self.gpu_set.get(L, ()) else 0, fns.index(fn), a0)
+            if mx:
+                fi, a0 = 0, (meta["layers"].index(L) * 512 + e) * self.exp_bytes
+            else:
+                fn, a0 = self.w.map[f"layers.{L}.experts.{e}.w1.weight"][:2]
+                fi = fns.index(os.path.join(self.dir, fn))
+            L_.nano_io_set(L, e, 1 if e in self.gpu_set.get(L, ()) else 0, fi, a0)
+            self.io_ent[(L, e)] = (fi, a0)
         mass = self._mass()
         tot = {L: v.sum() for L, v in mass.items()}
         rank = sorted(((mass[L][e] / tot[L], L, e) for (L, e) in self.tab if e not in self.gpu_set.get(L, ())), reverse=True)
@@ -131,7 +153,7 @@ class Graphed(NF.Fast):
 
     def io_stats(self):
         import ctypes
-        x = np.zeros(3, np.int64); self.lib.nano_io_stats(x.ctypes.data)
+        x = np.zeros(5, np.int64); self.lib.nano_io_stats(x.ctypes.data)
         return x                                       # reads issued, ready hits, hits on reads in flight
 
     # ------------------------------------------------------------ static state <-> eager state
@@ -191,6 +213,7 @@ class Graphed(NF.Fast):
         self.feed([1, 1784])
         self.reset()
         per = self.load_gpu_experts(gpu_experts)
+        self.gx_per = per
         t1 = time.time()
         got = self._io_setup(ram_gb)
         t2 = time.time()

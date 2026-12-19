@@ -132,6 +132,13 @@ static void *worker_main(void *arg) {
         int64_t g;
         unsigned spins = 0;
         while ((g = at_load(&p->gen.v)) == seen) {
+#ifdef Q4E_UMWAIT
+            /* WAITPKG: sleep in C0.1 on the line of gen until the main thread writes it (or ~50 us pass) */
+            _umonitor((void *)&p->gen.v);
+            if (at_load(&p->gen.v) != seen) continue;
+            _umwait(1, __rdtsc() + 150000);
+            continue;
+#endif
             _mm_pause();
             /* Back off after ~1 ms of idling so a parked pool does not burn a core. */
             if (++spins > 20000) {

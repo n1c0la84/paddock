@@ -16,19 +16,27 @@
 #define EXPORT __declspec(dllexport)
 #define NL 128
 #define NE 512
-#define EXP_BYTES 3342336
+static int EXP_BYTES = 3342336;                 /* the expert layout: nano_io_layout() changes it before init */
 #define SLOT_BYTES (EXP_BYTES + 2 * 4096)
 #define MAXF 8
-#define W1S 1572864
-#define W2Q 1671168
-#define W2S 3244032
+static int W1S = 1572864, W2Q = 1671168, W2S = 3244032;   /* offsets in an expert's bytes (official layout) */
+static uint8_t g_fmt = 0;                       /* nano_moe format bits for every expert: 2 = w2 in q2k */
+
+/* experts_m.bin (DS4's recipe): w1 MXFP4 as released, w2 q2k, 2703360 bytes; the default is the official layout */
+EXPORT void nano_io_layout(int exp_bytes, int fmt) {
+    EXP_BYTES = exp_bytes; g_fmt = (uint8_t)fmt;
+    W1S = (fmt & 1) ? 4096 * 3 * 84 : 1572864;              /* w1 in q2k: 4096 rows x 3 x 84 bytes, no scale tensor */
+    W2Q = (fmt & 1) ? 4096 * 3 * 84 : 1671168;
+    W2S = (fmt & 2) ? exp_bytes : 3244032;
+}
 
 int nano_moe(int ne, const uint8_t *fmt, const uint8_t *const *w1q, const uint8_t *const *w1s, const uint8_t *const *w2q,
              const uint8_t *const *w2s, const int *off, const int *tok, const float *wt, int nt, const float *lat, float *out,
              float clamp);
 
 typedef struct { uint8_t gpu, file; int64_t off; } ent_t;
-typedef struct { int L, e, state; uint64_t used; uint8_t *buf; int delta; OVERLAPPED ov; } slot_t;   /* 0 empty 1 reading 2 ready */
+typedef struct { int L, e, state, pre; uint64_t used; uint8_t *buf; int delta; int prev, next; OVERLAPPED ov, ov2, ov3, ov4; } slot_t;
+#define OVS(s) { &(s)->ov, &(s)->ov2, &(s)->ov3, &(s)->ov4 }   /* 0 empty 1 reading 2 ready */
 
 static ent_t tab[NL][NE];
 static int slot_of[NL][NE];
@@ -36,7 +44,48 @@ static HANDLE files[MAXF];
 static slot_t *slots;
 static int nslots;
 static uint64_t clock_;
-static int64_t st_read, st_hit, st_inflight;
+static int g_locked, g_ws;     /* g_ws: only a working-set minimum that holds the cache, no locked pages */
+EXPORT int nano_io_locked(void) { return g_locked; }
+static int64_t st_read, st_hit, st_inflight, st_pre, st_pre_used;
+static int lru_head = -1, lru_tail = -1;
+static int g_next = -1, g_next2 = -1;     /* pred2 (the MoE after the next) at pack[3 topk + 768] when g_next2 >= 0 */                            /* the next MoE layer (nano_token sets it): its predicted experts are read ahead */           /* most recently used first; empty slots at the tail */
+
+static void lru_unlink(int i) {
+    slot_t *s = &slots[i];
+    if (s->prev >= 0) slots[s->prev].next = s->next; else lru_head = s->next;
+    if (s->next >= 0) slots[s->next].prev = s->prev; else lru_tail = s->prev;
+    s->prev = s->next = -1;
+}
+static void lru_front(int i) {
+    lru_unlink(i);
+    slot_t *s = &slots[i];
+    s->next = lru_head; s->prev = -1;
+    if (lru_head >= 0) slots[lru_head].prev = i; else lru_tail = i;
+    lru_head = i;
+}
+static void lru_back(int i) {
+    lru_unlink(i);
+    slot_t *s = &slots[i];
+    s->prev = lru_tail; s->next = -1;
+    if (lru_tail >= 0) slots[lru_tail].next = i; else lru_head = i;
+    lru_tail = i;
+}
+static void use(slot_t *s) { s->used = ++clock_; lru_front((int)(s - slots)); }
+static int cmp_used(const void *a, const void *b) {
+    const uint64_t x = slots[*(const int *)a].used, y = slots[*(const int *)b].used;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void lru_rebuild(void) {                    /* the list in the order of the used counters */
+    int *o = malloc(sizeof(int) * (size_t)nslots);
+    for (int i = 0; i < nslots; i++) { o[i] = i; slots[i].prev = slots[i].next = -1; }
+    qsort(o, nslots, sizeof(int), cmp_used);
+    lru_head = nslots ? o[0] : -1; lru_tail = nslots ? o[nslots - 1] : -1;
+    for (int i = 0; i < nslots; i++) {
+        slots[o[i]].prev = i ? o[i - 1] : -1;
+        slots[o[i]].next = i + 1 < nslots ? o[i + 1] : -1;
+    }
+    free(o);
+}
 
 EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
     for (int i = 0; i < nf && i < MAXF; i++) {
@@ -47,13 +96,26 @@ EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
     memset(slot_of, 0xff, sizeof slot_of);
     slots = calloc(n, sizeof(slot_t));
     if (!slots) return -2;
+    {   /* a working set that holds the whole cache, so the slots can be locked: an unbuffered read into a locked,
+         * resident buffer costs the kernel no page faults when it probes and locks the pages */
+        SIZE_T mn, mx;
+        GetProcessWorkingSetSize(GetCurrentProcess(), &mn, &mx);
+        const SIZE_T need = (SIZE_T)n * SLOT_BYTES + ((SIZE_T)512 << 20);
+        g_ws = getenv("NANO_WS") != NULL;
+        g_locked = !(getenv("NANO_LOCK") || g_ws) ? 0 : SetProcessWorkingSetSizeEx(GetCurrentProcess(), mn + need, mx + need + ((SIZE_T)1 << 30), QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+    }
     for (nslots = 0; nslots < n; nslots++) {
         slot_t *s = &slots[nslots];
         s->buf = VirtualAlloc(NULL, SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!s->buf) break;                 /* fewer slots than asked: the caller reads nano_io_slots() */
+        if (g_locked && !g_ws && !VirtualLock(s->buf, SLOT_BYTES)) g_locked = 0;
         s->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        s->ov2.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        s->ov3.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        s->ov4.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         s->L = -1;
     }
+    lru_rebuild();
     return 0;
 }
 
@@ -63,56 +125,163 @@ EXPORT void nano_io_set(int L, int e, int gpu, int file, int64_t off) {
     tab[L][e].gpu = (uint8_t)gpu; tab[L][e].file = (uint8_t)file; tab[L][e].off = off;
 }
 
-EXPORT void nano_io_stats(int64_t *out) { out[0] = st_read; out[1] = st_hit; out[2] = st_inflight; }
+EXPORT void nano_io_stats(int64_t *out) { out[0] = st_read; out[1] = st_hit; out[2] = st_inflight; out[3] = st_pre; out[4] = st_pre_used; }
 
 static void drop(slot_t *s) {
     if (s->L >= 0) slot_of[s->L][s->e] = -1;
-    s->L = -1; s->state = 0;
+    s->L = -1; s->state = 0; s->pre = 0;
+    lru_back((int)(s - slots));
 }
 
 static void poll(slot_t *s) {
-    if (s->state == 1 && HasOverlappedIoCompleted(&s->ov)) {
-        DWORD got;
-        if (GetOverlappedResult(files[tab[s->L][s->e].file], &s->ov, &got, FALSE)) s->state = 2;
+    if (s->state == 1 && HasOverlappedIoCompleted(&s->ov) && HasOverlappedIoCompleted(&s->ov2) &&
+        HasOverlappedIoCompleted(&s->ov3) && HasOverlappedIoCompleted(&s->ov4)) {
+        DWORD got; int ok = 1;
+        OVERLAPPED *o[4] = OVS(s);
+        for (int i = 0; i < 4; i++) ok &= GetOverlappedResult(files[tab[s->L][s->e].file], o[i], &got, FALSE) != 0;
+        if (ok) s->state = 2;
         else drop(s);
     }
 }
 
-/* the least recently used slot that is not being read and that the current layer does not use */
-static slot_t *victim(int L) {
-    slot_t *best = NULL;
-    for (int i = 0; i < nslots; i++) {
+/* the least recently used slot that is not being read and that neither layer L nor L2 uses */
+static slot_t *victim2(int L, int L2) {
+    for (int i = lru_tail; i >= 0; i = slots[i].prev) {
         slot_t *s = &slots[i];
         poll(s);
         if (!s->state) return s;
-        if (s->state == 1 || s->L == L) continue;
-        if (!best || s->used < best->used) best = s;
+        if (s->state == 1 || s->L == L || s->L == L2) continue;
+        return s;
     }
-    return best;
+    return NULL;
+}
+static slot_t *victim(int L) { return victim2(L, -1); }
+/* for a read two layers ahead: also spare the next layer and any read the lookahead asked for */
+static slot_t *victim3(int L, int L2, int L3) {
+    for (int i = lru_tail; i >= 0; i = slots[i].prev) {
+        slot_t *s = &slots[i];
+        poll(s);
+        if (!s->state) return s;
+        if (s->state == 1 || s->L == L || s->L == L2 || s->L == L3 || s->pre) continue;
+        return s;
+    }
+    return NULL;
 }
 
+static int64_t tk_issue;
+/* Reads issued from a thread of their own: ReadFile of an unbuffered 2.7 MB request takes ~0.7 ms of kernel time to
+ * probe and lock the buffer's pages, which the compute thread then no longer pays. The slot's OVERLAPPED is marked
+ * pending before it is queued, so poll() and wait_slot() behave as if the read were already in flight. */
+typedef struct { int slot; DWORD n; } ioreq_t;
+/* One expert as two requests (first half, second half) when NANO_SPLIT: the drive serves them in parallel. Without
+ * the split ov2 is left completed (Internal 0), so poll() and wait_slot() need no other case. */
+static int g_split = -1;
+static int start_reads(slot_t *s, HANDLE f, DWORD n) {
+    OVERLAPPED *o[4] = OVS(s);
+    const int k = g_split >= 4 ? 4 : g_split >= 2 ? 2 : 1;
+    const DWORD part = (n / k) & ~(DWORD)4095;
+    for (int i = 0; i < 4; i++) {
+        if (i >= k) { o[i]->Internal = 0; o[i]->InternalHigh = 0; SetEvent(o[i]->hEvent); continue; }
+        const DWORD off = part * i, len = i == k - 1 ? n - off : part;
+        if (!ReadFile(f, s->buf + off, len, NULL, o[i]) && GetLastError() != ERROR_IO_PENDING) {
+            for (int j = i + 1; j < 4; j++) { o[j]->Internal = 0; SetEvent(o[j]->hEvent); }
+            return -1;
+        }
+    }
+    return 0;
+}
+#define IOQ 8192
+static ioreq_t ioq[2][IOQ];             /* queue 0: read-ahead, queue 1: reads the compute thread will wait for */
+static volatile LONG ioq_head[2], ioq_tail[2];
+static HANDLE io_sem[2], io_thread, io_thread2, io_more[8];
+static int g_iodemand = -1;
+static int g_iothread = -1;
+static DWORD WINAPI io_main(LPVOID arg) {
+    const int qi = (int)(INT_PTR)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    {   /* off the P cores the expert threads use: an E core (logical CPUs 12..19 here), unless NANO_IOMASK says otherwise */
+        const char *m = getenv("NANO_IOMASK");
+        const DWORD_PTR mask = m ? (DWORD_PTR)_strtoui64(m, NULL, 0) : (DWORD_PTR)0;
+        if (mask) SetThreadAffinityMask(GetCurrentThread(), mask);
+    }
+    for (;;) {
+        WaitForSingleObject(io_sem[qi], INFINITE);
+        const LONG t = InterlockedIncrement(&ioq_tail[qi]) - 1;   /* every release follows the write of its entry */
+        const ioreq_t r = ioq[qi][t % IOQ];
+        slot_t *s = &slots[r.slot];
+        if (start_reads(s, files[tab[s->L][s->e].file], r.n)) {
+            s->ov.Internal = (ULONG_PTR)0xC0000001L;      /* STATUS_UNSUCCESSFUL: GetOverlappedResult fails, the slot is dropped */
+            SetEvent(s->ov.hEvent);
+        }
+    }
+    return 0;
+}
+
+static int g_async;
+static int g_skip_rank = 64;
+static int64_t st_skip;
+EXPORT void nano_set_skip(int rank) { g_skip_rank = rank; }
+EXPORT int64_t nano_skip_count(void) { int64_t r = st_skip; st_skip = 0; return r; }          /* set around the read-ahead: those reads go through the I/O thread, demand reads do not */
 static slot_t *issue(int L, int e, slot_t *s) {
     if (!s) return NULL;
+    LARGE_INTEGER qa, qb; QueryPerformanceCounter(&qa);
     drop(s);
     const ent_t *t = &tab[L][e];
     int64_t a0 = t->off & ~(int64_t)4095;
     DWORD n = (DWORD)((t->off + EXP_BYTES - a0 + 4095) & ~(int64_t)4095);
-    s->L = L; s->e = e; s->delta = (int)(t->off - a0); s->used = ++clock_;
-    ResetEvent(s->ov.hEvent);
-    memset(&s->ov, 0, offsetof(OVERLAPPED, hEvent));
-    s->ov.Offset = (DWORD)(a0 & 0xFFFFFFFF); s->ov.OffsetHigh = (DWORD)(a0 >> 32);
-    if (!ReadFile(files[t->file], s->buf, n, NULL, &s->ov) && GetLastError() != ERROR_IO_PENDING) { s->L = -1; return NULL; }
+    s->L = L; s->e = e; s->delta = (int)(t->off - a0); use(s);
+    if (g_split < 0) g_split = getenv("NANO_SPLIT") ? atoi(getenv("NANO_SPLIT")) : 4;
+    {
+        OVERLAPPED *o[4] = OVS(s);
+        const int k = g_split >= 4 ? 4 : g_split >= 2 ? 2 : 1;
+        const DWORD part = (n / k) & ~(DWORD)4095;
+        for (int i = 0; i < 4; i++) {
+            ResetEvent(o[i]->hEvent);
+            memset(o[i], 0, offsetof(OVERLAPPED, hEvent));
+            const int64_t a1 = a0 + (int64_t)part * (i < k ? i : 0);
+            o[i]->Offset = (DWORD)(a1 & 0xFFFFFFFF); o[i]->OffsetHigh = (DWORD)(a1 >> 32);
+        }
+    }
+    if (g_iothread < 0) g_iothread = getenv("NANO_IOTHREAD") ? atoi(getenv("NANO_IOTHREAD")) : (g_locked && !g_ws ? 0 : 1);
+    if (g_iodemand < 0) g_iodemand = getenv("NANO_IODEMAND") ? atoi(getenv("NANO_IODEMAND")) : 1;
+    if (g_iothread && !io_thread) {
+        io_sem[0] = CreateSemaphoreW(NULL, 0, IOQ, NULL); io_sem[1] = CreateSemaphoreW(NULL, 0, IOQ, NULL);
+        io_thread = CreateThread(NULL, 0, io_main, (LPVOID)0, 0, NULL);
+        if (!io_thread) g_iothread = 0;
+        if (g_iodemand) io_thread2 = CreateThread(NULL, 0, io_main, (LPVOID)1, 0, NULL);
+        if (!io_thread2) g_iodemand = 0;
+        for (int i = 1; i < g_iothread && i < 8; i++) io_more[i] = CreateThread(NULL, 0, io_main, (LPVOID)0, 0, NULL);
+    }
+    const int qi = g_async ? 0 : 1;
+    if (g_iothread && (g_async || g_iodemand) && ioq_head[qi] - ioq_tail[qi] < IOQ) {
+        s->ov.Internal = (ULONG_PTR)0x00000103L;        /* STATUS_PENDING until the I/O thread has issued it */
+        s->ov2.Internal = s->ov3.Internal = s->ov4.Internal = (ULONG_PTR)0x00000103L;
+        ioq[qi][ioq_head[qi] % IOQ] = (ioreq_t){(int)(s - slots), n};
+        _ReadWriteBarrier();
+        ioq_head[qi]++;
+        ReleaseSemaphore(io_sem[qi], 1, NULL);
+    } else if (start_reads(s, files[t->file], n)) { s->L = -1; return NULL; }
     s->state = 1;
     slot_of[L][e] = (int)(s - slots);
     st_read++;
+    QueryPerformanceCounter(&qb); tk_issue += qb.QuadPart - qa.QuadPart;
     return s;
 }
 
+static int64_t tk_stall, n_stall;
+EXPORT double nano_issue_time(void) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); double r = (double)tk_issue / f.QuadPart; tk_issue = 0; return r; }
 static int wait_slot(slot_t *s) {
     if (s->state == 1) {
+        LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
+        poll(s);
+        if (s->state == 2) return 0;
+        n_stall++;
         DWORD got;
-        if (!GetOverlappedResult(files[tab[s->L][s->e].file], &s->ov, &got, TRUE)) { drop(s); return -1; }
+        OVERLAPPED *o[4] = OVS(s); int ok = 1;
+        for (int i = 0; i < 4; i++) ok &= GetOverlappedResult(files[tab[s->L][s->e].file], o[i], &got, TRUE) != 0;
+        if (!ok) { drop(s); return -1; }
         s->state = 2;
+        QueryPerformanceCounter(&b); tk_stall += b.QuadPart - a.QuadPart;
     }
     return 0;
 }
@@ -130,6 +299,7 @@ EXPORT int nano_io_fill(const int *Ls, const int *es, int n, int depth) {
     for (int i = (k > depth ? k - depth : 0); i < k; i++)
         if (wait_slot(&slots[i])) return -1;
     clock_ = (uint64_t)n + 1;
+    lru_rebuild();
     return k;
 }
 
@@ -145,8 +315,9 @@ EXPORT const uint8_t *nano_io_where(int L, int e) {
 EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clamp) {
     const float *wts = pack + topk, *lat = pack + 2 * topk;
     const uint8_t *pr[2][4][16];
-    uint8_t fm[16] = {0};
+    uint8_t fm[16];
     int off[17], tok[16] = {0}, n0 = 0, n1 = 0;
+    memset(fm, g_fmt, sizeof fm);
     float wt[2][16];
     slot_t *wait[16];
     for (int i = 0; i <= 16; i++) off[i] = i;
@@ -155,18 +326,40 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         if (tab[L][e].gpu) continue;
         int i = slot_of[L][e];
         slot_t *s = i >= 0 ? &slots[i] : NULL;
-        if (s) { poll(s); if (s->state == 2) st_hit++; else st_inflight++; }
+        if (s) { poll(s); if (s->state == 2) st_hit++; else st_inflight++; if (s->pre) { st_pre_used++; s->pre = 0; } }
         else s = issue(L, e, victim(L));
         if (!s) return -3;
-        s->used = ++clock_;
+        use(s);
         if (s->state == 2) {
             const uint8_t *b = s->buf + s->delta;
             pr[0][0][n0] = b; pr[0][1][n0] = b + W1S; pr[0][2][n0] = b + W2Q; pr[0][3][n0] = b + W2S;
             wt[0][n0++] = wts[j];
+        } else if (j >= g_skip_rank) {
+            st_skip++;                         /* a low-ranked expert still on its way from the disk: not waited for */
         } else {
             wait[n1] = s; wt[1][n1++] = wts[j];
         }
     }
+    g_async = 1;
+    if (g_next >= 0) {                     /* read ahead what the lookahead router expects in the next layer */
+        const float *pred = pack + 2 * topk + 768;
+        for (int j = 0; j < topk && j < 16; j++) {
+            const int e = (int)pred[j];
+            if (e < 0 || e >= NE || tab[g_next][e].gpu || slot_of[g_next][e] >= 0) continue;
+            slot_t *s = issue(g_next, e, victim2(L, g_next));
+            if (s) { s->pre = 1; st_pre++; }
+        }
+        if (g_next2 >= 0) {
+            const float *pred2 = pack + 3 * topk + 768;
+            for (int j = 0; j < topk && j < 16; j++) {
+                const int e = (int)pred2[j];
+                if (e < 0 || e >= NE || tab[g_next2][e].gpu || slot_of[g_next2][e] >= 0) continue;
+                slot_t *s = issue(g_next2, e, g_next2 == g_next ? victim2(L, g_next) : victim3(L, g_next, g_next2));
+                if (s) { s->pre = 1; st_pre++; }
+            }
+        }
+    }
+    g_async = 0;
     if (n0) { if (nano_moe(n0, fm, pr[0][0], pr[0][1], pr[0][2], pr[0][3], off, tok, wt[0], 1, lat, out, clamp)) return -1; }
     else memset(out, 0, 768 * sizeof(float));
     if (n1) {
@@ -213,7 +406,7 @@ EXPORT int nano_layer_multi(int L, int T, int topk, const int *ids, const float 
         if (s) poll(s);
         else s = issue(L, e, victim(L));
         if (!s) return -3;
-        s->used = ++clock_;
+        use(s);
         int g = s->state == 2 ? 0 : 1, k = n[g]++;
         if (g) wslot[k] = s;
         else {
@@ -223,7 +416,7 @@ EXPORT int nano_layer_multi(int L, int T, int topk, const int *ids, const float 
         for (int j = first[e]; j >= 0; j = nxt[j]) { tk[g][it[g]] = tokv[j]; wt[g][it[g]++] = wv[j]; }
         off[g][k + 1] = it[g];
     }
-    memset(fm, 0, sizeof fm);
+    memset(fm, g_fmt, sizeof fm);
     if (n[0]) { if (nano_moe(n[0], fm, pr[0][0], pr[0][1], pr[0][2], pr[0][3], off[0], tk[0], wt[0], T, lat, out, clamp)) return -1; }
     else memset(out, 0, (size_t)T * 768 * sizeof(float));
     if (n[1]) {
@@ -241,11 +434,56 @@ EXPORT int nano_layer_multi(int L, int T, int topk, const int *ids, const float 
 /* Releases the cache and the files (the engine is being unloaded). */
 EXPORT void nano_io_free(void) {
     for (int i = 0; i < nslots; i++) {
-        if (slots[i].state == 1) { DWORD got; GetOverlappedResult(files[tab[slots[i].L][slots[i].e].file], &slots[i].ov, &got, TRUE); }
+        if (slots[i].state == 1) { DWORD got; GetOverlappedResult(files[tab[slots[i].L][slots[i].e].file], &slots[i].ov, &got, TRUE);
+                                   GetOverlappedResult(files[tab[slots[i].L][slots[i].e].file], &slots[i].ov2, &got, TRUE);
+                                   GetOverlappedResult(files[tab[slots[i].L][slots[i].e].file], &slots[i].ov3, &got, TRUE);
+                                   GetOverlappedResult(files[tab[slots[i].L][slots[i].e].file], &slots[i].ov4, &got, TRUE); }
+        CloseHandle(slots[i].ov2.hEvent); CloseHandle(slots[i].ov3.hEvent); CloseHandle(slots[i].ov4.hEvent);
         VirtualFree(slots[i].buf, 0, MEM_RELEASE);
         CloseHandle(slots[i].ov.hEvent);
     }
     free(slots); slots = NULL; nslots = 0;
     for (int i = 0; i < MAXF; i++) if (files[i]) { CloseHandle(files[i]); files[i] = NULL; }
     memset(slot_of, 0xff, sizeof slot_of);
+}
+
+/* One token of the single-graph decode: the graph posts layer n's routing in packs + n * pstride and raises
+ * flags[0] to tick + n + 1; this answers in outs + n * ostride and raises flags[1] to the same value. */
+#include <intrin.h>
+#include <immintrin.h>
+static int64_t tk_wait, tk_cpu;
+static int g_prefetch = 1;
+EXPORT void nano_set_prefetch(int on) { g_prefetch = on; }
+EXPORT void nano_token_stats(double *out) {
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    out[0] = (double)tk_wait / f.QuadPart; out[1] = (double)tk_cpu / f.QuadPart; tk_wait = tk_cpu = 0;
+    out[2] = (double)tk_stall / f.QuadPart; out[3] = (double)n_stall; tk_stall = n_stall = 0;
+}
+EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned tick, const float *packs, int pstride,
+                      float *outs, int ostride, int topk, float clamp) {
+    LARGE_INTEGER f, t0, t;
+    QueryPerformanceFrequency(&f);
+    int ret = 0;
+    for (int n = 0; n < nl; n++) {
+        const unsigned want = tick + (unsigned)n + 1;
+        QueryPerformanceCounter(&t0);
+        while ((int)(flags[0] - want) < 0) {
+            _mm_pause();
+            QueryPerformanceCounter(&t);
+            if (t.QuadPart - t0.QuadPart > 10 * f.QuadPart) return -100 - n;     /* the GPU never posted */
+        }
+        _ReadWriteBarrier();
+        QueryPerformanceCounter(&t);
+        tk_wait += t.QuadPart - t0.QuadPart;
+        g_next = (n + 1 < nl && g_prefetch) ? Ls[n + 1] : -1;
+        g_next2 = (n + 2 < nl && g_prefetch == 2 && pstride >= 4 * topk + 768) ? Ls[n + 2] :
+                  (g_prefetch == 3 && g_next >= 0 && pstride >= 4 * topk + 768) ? g_next : -1;   /* 3: pred2 = next layer's 11th..20th */
+        if (!ret) ret = nano_layer(Ls[n], packs + (size_t)n * pstride, topk, outs + (size_t)n * ostride, clamp);
+        g_next = g_next2 = -1;
+        QueryPerformanceCounter(&t0);
+        tk_cpu += t0.QuadPart - t.QuadPart;
+        _mm_sfence();
+        flags[1] = want;                    /* answered even after an error, or the graph would wait forever */
+    }
+    return ret;
 }
