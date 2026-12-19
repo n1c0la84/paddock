@@ -1,11 +1,11 @@
 <!DOCTYPE html><html><head><meta charset="utf-8"><link rel="stylesheet" href="og.css"></head><body>
 <div class="top"><img src="../favicon.png" alt=""><b>paddock</b><span class="pill"><i></i>How it works</span></div>
-<h1>How a 35B model fits in<br><em>4.7 GB of VRAM</em></h1>
+<h1>How a 95B model runs on<br><em>a gaming laptop</em></h1>
 <div class="flow">
-  <div class="node gpu"><b>GPU</b><span>attention, tensor cores,<br>1,100 hot experts</span></div>
+  <div class="node gpu"><b>GPU</b><span>trunk in 4 bits,<br>one CUDA graph per token</span></div>
   <span class="arrow">⇄</span>
-  <div class="node cpu"><b>CPU</b><span>AVX-VNNI kernels,<br>the other ~9,100 experts</span></div>
+  <div class="node cpu"><b>CPU · RAM</b><span>17 GB cache of<br>the most used experts</span></div>
   <span class="arrow">⇄</span>
-  <div class="node"><b>RAM · SSD</b><span>32 GB of RAM,<br>n-gram table on disk</span></div>
+  <div class="node"><b>SSD</b><span>37 GB of experts,<br>read when needed</span></div>
 </div>
 </body></html>

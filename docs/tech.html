@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>paddock · How it works</title>
-<meta name="description" content="How paddock splits a 35B mixture-of-experts model between an 8 GB GPU and the CPU: CUDA graphs, tensor cores, AVX-VNNI, fp16 KV on demand.">
+<meta name="description" content="How paddock runs Mistral 5 Nano, a 95B mixture of experts, on an 8 GB GPU by paging its experts from the SSD, and fits Qwen4-35B-A3B in 4.7 GB of VRAM.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="paddock">
 <meta property="og:title" content="paddock · How it works">
-<meta property="og:description" content="How paddock splits a 35B mixture-of-experts model between an 8 GB GPU and the CPU: CUDA graphs, tensor cores, AVX-VNNI, fp16 KV on demand.">
+<meta property="og:description" content="How paddock runs Mistral 5 Nano, a 95B mixture of experts, on an 8 GB GPU by paging its experts from the SSD, and fits Qwen4-35B-A3B in 4.7 GB of VRAM.">
 <meta property="og:url" content="https://ssilvestri15.github.io/paddock/tech.html">
 <meta property="og:image" content="https://ssilvestri15.github.io/paddock/og-tech.png">
 <meta property="og:image:width" content="1200">
@@ -28,13 +28,35 @@
 </nav>
 <main>
   <div class="hero">
-    <span class="pill"><i></i>Qwen4-35B-A3B · UD-IQ4_XS · 32k context</span>
-    <h1>How a 35B model fits in <em>4.7 GB of VRAM</em></h1>
-    <p class="lead">paddock is written from scratch in C and CUDA for one model and one kind of machine: a gaming laptop with an 8 GB GPU, a modern Intel CPU and 32 GB of RAM.</p>
+    <span class="pill"><i></i>Mistral 5 Nano · Qwen4-35B-A3B</span>
+    <h1>How a 95B model runs on <em>a gaming laptop</em></h1>
+    <p class="lead">paddock is written from scratch for two models and one kind of machine: a gaming laptop with an 8 GB GPU, a modern Intel CPU and 32 GB of RAM. Mistral 5 Nano pages its experts from the SSD; Qwen4-35B-A3B fits everything it needs per token in 4.7 GB of VRAM.</p>
   </div>
 
+  <section id="nano">
+    <h2>Mistral 5 Nano: experts paged from the SSD</h2>
+    <p class="sub">Mistral 5 Nano (NemoChonk-Nano-95B-A7B) has 28 MoE layers with 512 experts each, of which the router picks 10, plus a shared expert. Its experts take 37 GB: they don't fit in VRAM, and not in RAM either. So they are paged, like virtual memory.</p>
+    <div class="flow">
+      <div class="node gpu"><b>GPU</b><span>trunk in 4 bits, attention,<br>recurrent blocks, routers</span></div>
+      <span class="arrow">⇄</span>
+      <div class="node cpu"><b>CPU · 17 GB of RAM</b><span>the most used experts,<br>least recently used evicted</span></div>
+      <span class="arrow">⇄</span>
+      <div class="node ssd"><b>SSD · 37 GB</b><span>every expert, read<br>when a token needs it</span></div>
+    </div>
+    <div class="cards">
+      <div class="card"><div class="ico">P</div><h3>Experts paged from the SSD</h3>
+        <p>An expert missing from the RAM cache is read from the SSD as one unbuffered read, split into 4 parallel requests. Read-ahead threads fetch the experts the next layer will probably need, and the three lowest-ranked experts of a layer are not waited for if they are still on the disk.</p></div>
+      <div class="card"><div class="ico">G</div><h3>One CUDA graph per token</h3>
+        <p>The whole token is one graph with fused kernels. The routed experts are handed to the CPU right after the router reads its input, so the CPU computes them while the GPU runs the attention or recurrent block of the same layer: 29–31 tok/s.</p></div>
+      <div class="card"><div class="ico">4</div><h3>Small formats, measured</h3>
+        <p>The trunk is stored in e2m1 with a bf16 scale per 32 values; the experts' up projection as released (MXFP4), the down projection in a 2-bit format fitted with an importance matrix. Held-out text: 0.8378 bits per byte against 0.8366 with an FP8 trunk.</p></div>
+      <div class="card"><div class="ico">⇆</div><h3>Same app, another chat format</h3>
+        <p>An adapter turns each conversation into Nano's own format and Nano's answers, reasoning and tool calls back, so the server, the agent and the APIs need no change. Snapshots of the recurrent state let a chat resume without being read again.</p></div>
+    </div>
+  </section>
+
   <section>
-    <h2>The model, and why it can be split</h2>
+    <h2>Qwen4-35B-A3B: how it fits in 4.7 GB of VRAM</h2>
     <p class="sub">Qwen4-35B-A3B is a mixture of experts: 40 layers, each with 256 small "experts", of which only 8 are used for every token. So each token touches about 3 billion parameters out of 35. The parts every token needs go on the GPU; the experts are spread by how often they are used.</p>
     <div class="flow">
       <div class="node gpu"><b>GPU · 4.7 GB</b><span>attention, DeltaNet, router,<br>shared expert, 1,100 hot experts</span></div>
@@ -46,7 +68,7 @@
   </section>
 
   <section>
-    <h2>Generation: one token at a time</h2>
+    <h2>Qwen4 generation: one token at a time</h2>
     <div class="cards">
       <div class="card"><div class="ico">G</div><h3>The trunk runs as a CUDA graph</h3>
         <p>Every token runs the same sequence of GPU kernels, recorded once as a CUDA graph and replayed, so there is almost no launch overhead. The matrix–vector kernels use int8 dot products (dp4a) on quantized activations.</p></div>
@@ -60,7 +82,7 @@
   </section>
 
   <section>
-    <h2>Reading the prompt: 256 tokens at a time</h2>
+    <h2>Qwen4 prompts: 256 tokens at a time</h2>
     <div class="cards">
       <div class="card"><div class="ico">T</div><h3>Tensor cores, in int8</h3>
         <p>Prompts of 256 tokens or more are read in blocks of 256, split into two halves that overlap GPU and CPU work. The trunk matrices are multiplied on the tensor cores with <code>mma.sync</code> m16n8k16 int8: Q8_0, Q5_K and Q6_K weights are unpacked to int8 in shared memory with their scales, and the result is rescaled every 16 columns, so the arithmetic is the same as the one-token path, just reordered.</p></div>
@@ -72,7 +94,7 @@
   </section>
 
   <section>
-    <h2>Video memory: from 6.6 to 4.7 GB</h2>
+    <h2>Qwen4 video memory: from 6.6 to 4.7 GB</h2>
     <div class="cards">
       <div class="card"><div class="ico">16</div><h3>KV cache in fp16</h3><p>The attention cache is stored in half precision: half the memory of float32, with no measurable change in the output.</p></div>
       <div class="card"><div class="ico">V</div><h3>KV mapped on demand</h3><p>The full 32k context is reserved as address space with CUDA virtual memory, and physical memory is mapped in 2 MB pieces as the chat grows. A short chat uses little; a new chat gives the memory back.</p></div>
@@ -89,7 +111,7 @@
   </section>
 
   <section>
-    <h2>How we checked the quality</h2>
+    <h2>How we checked Qwen4's quality</h2>
     <p class="sub">Every change was compared with the reference path on the same text: the full probability distribution of the next token (KL divergence), not just the generated words. All changes stay inside the engine's own numerical noise, which we measured by comparing two correct paths with each other.</p>
     <div class="tbl wrap"><table>
       <tr><th>Change</th><th class="n">KL vs reference</th><th class="n">Engine noise</th><th class="n">Top token equal</th></tr>
@@ -101,7 +123,7 @@
   <section>
     <h2>Around the engine</h2>
     <div class="cards">
-      <div class="card"><h3>Desktop app</h3><p>A native Windows window (WebView2) with chats, an agent that can use tools, voice input and a switch between the normal and an uncensored variant, applied as a small tensor overlay.</p></div>
+      <div class="card"><h3>Desktop app</h3><p>A native Windows window (WebView2) with chats, an agent that can use tools, voice input and a switch between Mistral 5 Nano and Qwen4, as released or with an uncensored or a cyber overlay (a small tensor overlay).</p></div>
       <div class="card"><h3>OpenAI-compatible API</h3><p><code>/v1/chat/completions</code> on localhost, so tools like opencode can use it as a backend.</p></div>
       <div class="card"><h3>Request queue and state cache</h3><p>Several chats share one engine: their states are saved and restored instead of re-read.</p></div>
     </div>

@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>paddock · a 35B model on a gaming laptop</title>
-<meta name="description" content="Qwen4-35B-A3B at 48 tokens per second on an RTX 4060 laptop, using 4.7 GB of VRAM.">
+<title>paddock · a 95B model on a gaming laptop</title>
+<meta name="description" content="Mistral 5 Nano, 95 billion parameters, at 29–31 tokens per second on an RTX 4060 laptop, with its 37 GB of experts paged from the SSD.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="paddock">
-<meta property="og:title" content="paddock · a 35B model on a gaming laptop">
-<meta property="og:description" content="Qwen4-35B-A3B at 48 tokens per second on an RTX 4060 laptop, using 4.7 GB of VRAM.">
+<meta property="og:title" content="paddock · a 95B model on a gaming laptop">
+<meta property="og:description" content="Mistral 5 Nano, 95 billion parameters, at 29–31 tokens per second on an RTX 4060 laptop, with its 37 GB of experts paged from the SSD.">
 <meta property="og:url" content="https://ssilvestri15.github.io/paddock/">
 <meta property="og:image" content="https://ssilvestri15.github.io/paddock/og-home.png">
 <meta property="og:image:width" content="1200">
@@ -29,17 +29,17 @@
 <main>
   <div class="hero">
     <span class="pill"><i></i>RTX 4060 Laptop · Core Ultra 9 185H · 32 GB RAM</span>
-    <h1>A 35-billion-parameter model,<br><em>on a gaming laptop</em></h1>
-    <p class="lead">paddock runs Qwen4-35B-A3B on an ordinary laptop with an 8 GB graphics card, about as fast as you can read, and leaves half of the graphics memory free.</p>
+    <h1>A 95-billion-parameter model,<br><em>on a gaming laptop</em></h1>
+    <p class="lead">paddock runs Mistral 5 Nano on an ordinary laptop with an 8 GB graphics card and 32 GB of memory. Its experts take 37 GB, more than the laptop has, so paddock keeps them on the SSD and brings them in as they are needed, like virtual memory.</p>
     <div class="stats">
-      <div class="stat red"><b>48.7<small>tok/s</small></b><span>writing speed, steady state</span></div>
-      <div class="stat"><b>~180<small>tok/s</small></b><span>reading a prompt, 512 to 8k tokens</span></div>
-      <div class="stat"><b>4.7<small>GB</small></b><span>of the 8 GB of video memory used</span></div>
-      <div class="stat"><b>0.4<small>s</small></b><span>to start a chat with a known system prompt</span></div>
+      <div class="stat red"><b>29–31<small>tok/s</small></b><span>writing speed</span></div>
+      <div class="stat"><b>95B<small>params</small></b><span>about 7B used for each word</span></div>
+      <div class="stat"><b>37<small>GB</small></b><span>of experts, paged from the SSD</span></div>
+      <div class="stat"><b>17<small>GB</small></b><span>of RAM caching the most used ones</span></div>
     </div>
     <div class="cta">
-      <a class="btn red" href="bench.html">See the benchmarks</a>
-      <a class="btn" href="tech.html">How it works</a>
+      <a class="btn red" href="tech.html#nano">How it works</a>
+      <a class="btn" href="bench.html">Benchmarks</a>
     </div>
   </div>
 
@@ -51,7 +51,7 @@
     </div>
     <div class="shots two">
       <figure class="shot"><img src="shot-agent.png" alt="paddock agent with tools"><figcaption>The agent fixing a bug: it reads the file, edits it and runs it. Every tool call is a card you can open.</figcaption></figure>
-      <figure class="shot narrow"><img src="shot-engine.png" alt="paddock engine panel"><figcaption>The engine panel: normal or uncensored model, and how much context to keep.</figcaption></figure>
+      <figure class="shot narrow"><img src="shot-engine.png" alt="paddock engine panel"><figcaption>The engine panel: which model to run, Mistral 5 Nano or Qwen4 with its variants, and how much context to keep.</figcaption></figure>
     </div>
   </section>
 
@@ -59,22 +59,32 @@
     <h2>The idea, in plain words</h2>
     <div class="cards">
       <div class="card"><div class="ico">1</div><h3>Only a small part works at a time</h3>
-        <p>The model has 35 billion parameters, but for each word it uses only about 3 billion: it picks 8 small "experts" out of 256 in every layer.</p></div>
-      <div class="card"><div class="ico">2</div><h3>Graphics card and processor share the job</h3>
-        <p>The parts used for every word live on the graphics card. The experts used most often join them; the others stay in the laptop's normal memory, where the processor computes them, in step with the card.</p></div>
+        <p>Mistral 5 Nano has 95 billion parameters, but for each word it uses only about 7 billion: it picks 10 small "experts" out of 512 in each of its 28 expert layers.</p></div>
+      <div class="card"><div class="ico">2</div><h3>Card, memory and SSD share the job</h3>
+        <p>The parts used for every word live on the graphics card. The experts used most often stay in the laptop's memory, where the processor computes them while the card works; the rest wait on the SSD until a word needs them.</p></div>
       <div class="card"><div class="ico">3</div><h3>Built for this one machine</h3>
-        <p>Instead of a general tool for every model, paddock is written for one model and one kind of laptop, down to the instructions of this processor and this graphics card.</p></div>
+        <p>Instead of a general tool for every model, paddock is written for its two models and one kind of laptop, down to the instructions of this processor and this graphics card.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Two models, one switch</h2>
+    <p class="sub">The app switches between two models with one click. Chats, the agent and the APIs work the same with both.</p>
+    <div class="cards">
+      <div class="card"><h3>Mistral 5 Nano</h3><p>95 billion parameters, about 7 billion per word. 29–31 words per second, with the experts paged from the SSD. The bigger of the two, and the heart of paddock. Context: 7,680 tokens.</p></div>
+      <div class="card"><h3>Qwen4-35B-A3B</h3><p>35 billion parameters, about 3 billion per word. 48.7 words per second, ~180 per second reading a prompt, 4.7 GB of video memory and a 32k context. Also with an uncensored or a cyber overlay.</p></div>
     </div>
   </section>
 
   <section>
     <h2>What changed in the last version</h2>
     <div class="cards">
-      <div class="card"><h3>2 GB less video memory</h3><p>From 6.6 GB to 4.7 GB, by storing the model's memory of the conversation more compactly and only as it is needed.</p></div>
-      <div class="card"><h3>Prompts read twice as fast</h3><p>Long prompts are read in blocks of 256 words, using the graphics card's tensor cores, the parts made for this kind of math.</p></div>
-      <div class="card"><h3>Same answers</h3><p>Every change was checked against the previous version word by word and probability by probability.</p></div>
+      <div class="card"><h3>Mistral 5 Nano</h3><p>A second model to switch to, run from its official weights, with its experts paged from the SSD. The app, the agent and the APIs work with it unchanged.</p></div>
+      <div class="card"><h3>Qwen4 writes faster</h3><p>The attention step of each new word went from about 3.7 to 0.9 ms by splitting the work across more of the graphics card: 45–50 words per second instead of 41–43.</p></div>
+      <div class="card"><h3>Qwen4 reads ~15% faster</h3><p>The experts a long prompt needs are gathered by six CPU threads into memory the graphics card can copy from directly, while it keeps computing.</p></div>
+      <div class="card"><h3>A rare bug fixed</h3><p>About once every thousand words, a cache could hand a word the wrong embedding for the rest of the session. A new equivalence test now checks the engine against itself.</p></div>
     </div>
-    <p class="muted" style="margin-top:22px">Is it faster than llama.cpp? At writing, yes, with less memory. At reading long prompts, no: llama.cpp is about 2–3× faster there. All the numbers are on the <a href="bench.html">benchmarks page</a>.</p>
+    <p class="muted" style="margin-top:22px">With Qwen4, is it faster than llama.cpp? At writing, yes, with less memory. At reading long prompts, no: llama.cpp is about 2–3× faster there. All the numbers are on the <a href="bench.html">benchmarks page</a>.</p>
   </section>
 </main>
 <footer>paddock · open source on <a href="https://github.com/ssilvestri15/paddock">GitHub</a></footer>
