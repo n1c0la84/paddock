@@ -161,5 +161,10 @@ impostazioni diverse differiscono già del 7% al primo sottostrato.
   distinzione lungo direzioni nuove: rimisurata, la separazione resta 0,96–1,00 dal sottostrato 20.
 - Costo sul testo normale (bit/byte): 0,8574 base, 0,8595 col blocco, 0,8637 con l'ablazione di rango 1,
   0,8626 con entrambi.
-- In corso: ablazione di sottospazi di rango crescente (stima iterativa sui prompt pari, misura sui dispari).
+- Ablazione di sottospazi di rango crescente (stima iterativa sui 24+24 prompt pari, misura sui dispari;
+  separazione media dei sottostrati 20–71): 0,993 senza ablazione, 0,993 / 0,982 / 0,942 / 0,967 / 0,934 / 0,916
+  coi ranghi 1–6. Ogni nuova direzione è del tutto ortogonale alle precedenti: la rete riscrive la differenza lungo
+  assi nuovi. Al rango 6 il modello si rompe già (0,9142 bit/byte; un prompt di codice degenera in "2. 2.2. …"),
+  mentre la separazione resta sopra 0,9. Con questi prompt, togliere direzioni in tutti i 72 writer non basta e costa
+  troppo; le direzioni dei primi sottostrati, stimate su pochi prompt, sono in buona parte rumore.
 - Non ancora misurato: come cambiano le risposte ai prompt offensivi.

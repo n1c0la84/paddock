@@ -98,6 +98,42 @@ def writer_order(blocks):
 # in that writer's subspace is removed. ABLATE_RANK=r keeps only the first r directions of each writer.
 ABLATE_DIRS = os.environ.get("ABLATE_DIRS", "")
 ABLATE_RANK = int(os.environ.get("ABLATE_RANK", "0"))
+# ABLATE_LAYERS="20-44,60": only the writers with these indices (0..71, in writer_order); ABLATE_ALPHA=a removes the
+# fraction a of the component (1 = all of it; stored as Q*sqrt(a), so every path computes S - a*(S Q^T) Q)
+ABLATE_LAYERS = os.environ.get("ABLATE_LAYERS", "")
+ABLATE_ALPHA = float(os.environ.get("ABLATE_ALPHA", "1"))
+# ABLATE_MODE, a comma list of:
+#   state  the wide residual state after each write (default)
+#   write  each mixer's output U before it is written: the same as orthogonalizing every matrix that produces U
+#          (attention o_proj, MLP and shared expert w2, routed_expert_up_proj, which carries all routed experts) against
+#          the direction the write takes in the 3 streams, sum_s write_weight[s] * d[s]
+#   read   each read after its norm: the same as orthogonalizing the input of every matrix that reads it (q/k/v and
+#          the GDP projections, MLP w1, the expert down projection and the router) against what the previous writer's
+#          direction becomes there, norm_weight * sum_s read_weight[s] * d[s]
+ABLATE_MODE = set(filter(None, os.environ.get("ABLATE_MODE", "state").split(",")))
+
+
+def reader_order(blocks):
+    """(reader prefix, its norm weight, index of the last writer before it or -1), for the readers of the blocks."""
+    out, k = [], -1
+    for i, kind, jj, fk in blocks:
+        j = i if fk == "E" else jj
+        if fk == "E":
+            out.append((f"layers.{j}.shortcut_moe_reader", f"layers.{j}.shortcut_moe_pre_norm.weight", k))
+        out.append((f"layers.{i}.attention_connection.reader", f"layers.{i}.attention_norm.weight", k))
+        k += 1
+        if j is not None:
+            out.append((f"layers.{j}.ffn_connection.reader", f"layers.{j}.ffn_norm.weight", k))
+            k += 1
+    return out
+
+
+def _ranges(s):
+    out = set()
+    for it in filter(None, (x.strip() for x in s.split(","))):
+        a, _, b = it.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
 
 
 def ortho(D):
@@ -125,17 +161,18 @@ def load_dirs(path, n_writers):
 
 def ablate_dirs(blocks):
     """{writer prefix: orthonormal basis Q [r, ns*C] float32 on the CPU}, empty when ABLATE_DIRS is not set."""
-    if not ABLATE_DIRS:
+    if not ABLATE_DIRS or ABLATE_ALPHA <= 0:
         return {}
     names = writer_order(blocks)
     D = load_dirs(ABLATE_DIRS, len(names))
     if ABLATE_RANK:
         D = D[:, :ABLATE_RANK]
+    keep = _ranges(ABLATE_LAYERS) if ABLATE_LAYERS else set(range(len(names)))
     out = {}
-    for n, d in zip(names, D):
+    for k, (n, d) in enumerate(zip(names, D)):
         q = ortho(d)
-        if len(q):
-            out[n] = q
+        if len(q) and k in keep:
+            out[n] = q * math.sqrt(ABLATE_ALPHA)
     return out
 
 
