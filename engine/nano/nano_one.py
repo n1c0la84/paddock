@@ -309,6 +309,41 @@ class Fused(One):
             self.h_margin = float(os.environ.get("NANO_HEAD_MARGIN", "8"))
         self._head_to_host()
 
+    def _io_setup(self, ram_gb):
+        got = super()._io_setup(ram_gb)
+        self._prior_setup()
+        return got
+
+    def _prior_setup(self, w=None):
+        """Route prior (NANO_PRIOR, a bias added to the router's selection score, 0.08 by default; 0 = off. Heldout with the rank-7 skip: 1.0762 -> 1.0732 bits per byte, reads per token on new text ~25 -> ~14): the decode's router biases
+        go to mapped host memory, where csrc/nano_io.c adds w to the experts in the RAM cache as they come and go; the
+        experts in VRAM have it always. Only which experts are chosen changes, not their weights. Before the graphs
+        are captured: they read the biases through these pointers."""
+        w = float(os.environ.get("NANO_PRIOR", "0.08")) if w is None else w
+        L_ = self.lib
+        L_.nano_io_prior.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float]
+        if getattr(self, "_rb", None) is None:
+            NLx, NE = 128, 512
+            h, d = mapped(NLx * NE * 4)
+            self._rb = (np.ctypeslib.as_array((ctypes.c_float * (NLx * NE)).from_address(h)).reshape(NLx, NE), d)
+            self._rb0 = np.zeros((NLx, NE), np.float32)
+            for L in sorted({L for L, _ in self.tab}):
+                self._rb0[L] = self.g(f"layers.{L}.router_biases").float().cpu().numpy()
+            self._rb0_base = self._rb0.copy()
+        self._rb0[:] = self._rb0_base
+        for L, es in self.gpu_set.items():
+            self._rb0[L, list(es)] += w
+        self._rb[0][:] = self._rb0
+        self.prior_w = w
+        L_.nano_io_prior(self._rb[0].ctypes.data, self._rb0.ctypes.data, w)
+
+    def _rbias(self, L):
+        """Device pointer of layer L's router biases for the decode graph: the mapped ones of the route prior."""
+        rb = getattr(self, "_rb", None)
+        if rb is None:
+            return self._f32(f"layers.{L}.router_biases").data_ptr()
+        return rb[1] + L * 512 * 4
+
     def prepare(self, gpu_experts=0, ram_gb=17.0):
         if os.environ.get("NANO_HEAD2", "1") != "0" and os.environ.get("NANO_HEADMAP", "1") != "0":
             self.head_fp8 = True
@@ -515,13 +550,13 @@ class Fused(One):
         nxt = self.next_moe.get(j)
         n2 = self.next_moe.get(nxt) if nxt is not None else None
         self._gemv(("route", j), b["sc"], 3072)
-        _ck(_G.nano_router(b["logit"].data_ptr(), self._f32(p + "router_biases").data_ptr(),
+        _ck(_G.nano_router(b["logit"].data_ptr(), self._rbias(j),
                            b["nlogit"].data_ptr() if nxt is not None else 0,
-                           self._f32(f"layers.{nxt}.router_biases").data_ptr() if nxt is not None else 0,
+                           self._rbias(nxt) if nxt is not None else 0,
                            b["lat"].data_ptr(), k, float(m.rscale), b["pack"].data_ptr(),
                            b["ids64"].data_ptr() if j in self.gx else 0,
                            b["n2logit"].data_ptr() if n2 is not None and not self.pred_wide else 0,
-                           self._f32(f"layers.{n2}.router_biases").data_ptr() if n2 is not None and not self.pred_wide else b["pack"].data_ptr(),
+                           self._rbias(n2) if n2 is not None and not self.pred_wide else b["pack"].data_ptr(),
                            2 * k if self.pred_wide else k, self._st()), "router")
         self.pack_dev = b["pack"].view(1, -1)
         yield ("post", j)

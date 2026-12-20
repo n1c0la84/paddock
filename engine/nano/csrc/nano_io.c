@@ -8,6 +8,7 @@
  * the present ones with nano_moe while the disk works, then waits and computes the rest. No threads.
  */
 #include <windows.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,15 @@ static void lru_rebuild(void) {                    /* the list in the order of t
     free(o);
 }
 
+/* The routed experts on the integrated GPU (nano_igpu.c, NANO_IGPU=1): the slots are then one block it reads. */
+int nano_igpu_init(const void *base, size_t bytes, unsigned w1s, unsigned w2q);
+int nano_igpu_submit(int k, int n, const uint8_t *const *ptr, const float *wt, const float *lat, float clamp);
+int nano_igpu_finish(float *out);
+static int g_igpu;
+static uint8_t *g_slab;
+
+EXPORT int nano_io_igpu(void) { return g_igpu; }
+
 EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
     for (int i = 0; i < nf && i < MAXF; i++) {
         files[i] = CreateFileW(paths[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
@@ -104,9 +114,17 @@ EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
         g_ws = getenv("NANO_WS") != NULL;
         g_locked = !(getenv("NANO_LOCK") || g_ws) ? 0 : SetProcessWorkingSetSizeEx(GetCurrentProcess(), mn + need, mx + need + ((SIZE_T)1 << 30), QUOTA_LIMITS_HARDWS_MIN_DISABLE);
     }
+    {
+        const char *v = getenv("NANO_IGPU");
+        g_igpu = v && atoi(v) && (g_fmt & 2) && !(g_fmt & 1);     /* MXFP4 w1, q2k w2: the formats its kernels read */
+        if (g_igpu) {
+            g_slab = VirtualAlloc(NULL, (SIZE_T)n * SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!g_slab) g_igpu = 0;
+        }
+    }
     for (nslots = 0; nslots < n; nslots++) {
         slot_t *s = &slots[nslots];
-        s->buf = VirtualAlloc(NULL, SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        s->buf = g_slab ? g_slab + (SIZE_T)nslots * SLOT_BYTES : VirtualAlloc(NULL, SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!s->buf) break;                 /* fewer slots than asked: the caller reads nano_io_slots() */
         if (g_locked && !g_ws && !VirtualLock(s->buf, SLOT_BYTES)) g_locked = 0;
         s->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -116,6 +134,10 @@ EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
         s->L = -1;
     }
     lru_rebuild();
+    if (g_igpu && nano_igpu_init(g_slab, (size_t)nslots * SLOT_BYTES, (unsigned)W1S, (unsigned)W2Q)) {
+        fprintf(stderr, "nano_io: iGPU not available, the experts stay on the CPU\n");
+        g_igpu = 0;
+    }
     return 0;
 }
 
@@ -127,8 +149,21 @@ EXPORT void nano_io_set(int L, int e, int gpu, int file, int64_t off) {
 
 EXPORT void nano_io_stats(int64_t *out) { out[0] = st_read; out[1] = st_hit; out[2] = st_inflight; out[3] = st_pre; out[4] = st_pre_used; }
 
+/* Route prior: the decode's router biases live in mapped host memory (g_rb, [NL][NE]); an expert in the RAM cache
+ * gets g_prior on top of its base bias g_rb0 (the experts in VRAM have it in g_rb0 already), so the router prefers
+ * the experts it can have without the SSD. The weights of the chosen experts do not change (they come from the
+ * sigmoid alone). nano_io_prior(NULL, NULL, 0) turns it off. */
+static float *g_rb; static const float *g_rb0; static float g_prior;
+static void rb_set(int L, int e, int on) { if (g_rb) g_rb[L * NE + e] = g_rb0[L * NE + e] + (on ? g_prior : 0.f); }
+EXPORT void nano_io_prior(float *rb, const float *rb0, float w) {
+    g_rb = rb; g_rb0 = rb0; g_prior = w;
+    if (rb)
+        for (int L = 0; L < NL; L++)
+            for (int e = 0; e < NE; e++) rb_set(L, e, slot_of[L][e] >= 0);
+}
+
 static void drop(slot_t *s) {
-    if (s->L >= 0) slot_of[s->L][s->e] = -1;
+    if (s->L >= 0) { slot_of[s->L][s->e] = -1; rb_set(s->L, s->e, 0); }
     s->L = -1; s->state = 0; s->pre = 0;
     lru_back((int)(s - slots));
 }
@@ -283,6 +318,7 @@ static slot_t *issue(int L, int e, slot_t *s) {
     } else if (start_reads(s, files[t->file], n)) { s->L = -1; return NULL; }
     s->state = 1;
     slot_of[L][e] = (int)(s - slots);
+    rb_set(L, e, 1);
     st_read++;
     QueryPerformanceCounter(&qb); tk_issue += qb.QuadPart - qa.QuadPart;
     return s;
@@ -332,11 +368,12 @@ EXPORT int nano_io_admit(int L, int e, const uint8_t *src) {
     if (!src) return 0;
     slot_t *s = victim(L);
     if (!s) return -1;
-    if (s->L >= 0) slot_of[s->L][s->e] = -1;
+    if (s->L >= 0) { slot_of[s->L][s->e] = -1; rb_set(s->L, s->e, 0); }
     s->delta = 0;
     memcpy(s->buf, src, (size_t)EXP_BYTES);
     s->L = L; s->e = e; s->state = 2; s->pre = 0;
     slot_of[L][e] = (int)(s - slots);
+    rb_set(L, e, 1);
     use(s);
     return 1;
 }
@@ -404,17 +441,37 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         }
     }
     g_async = 0;
-    if (n0) { if (nano_moe(n0, fm, pr[0][0], pr[0][1], pr[0][2], pr[0][3], off, tok, wt[0], 1, lat, out, clamp)) return -1; }
-    else memset(out, 0, 768 * sizeof(float));
-    if (n1) {
-        float o2[768];
+    if (g_igpu) {                          /* the iGPU: the experts in RAM go now, those from the disk when they arrive */
+        if (n0 && nano_igpu_submit(0, n0, pr[0][0], wt[0], lat, clamp)) return -1;
         for (int i = 0; i < n1; i++) {
             if (wait_slot(wait[i])) return -2;
-            const uint8_t *b = wait[i]->buf + wait[i]->delta;
-            pr[1][0][i] = b; pr[1][1][i] = b + W1S; pr[1][2][i] = b + W2Q; pr[1][3][i] = b + W2S;
+            pr[1][0][i] = wait[i]->buf + wait[i]->delta;
         }
-        if (nano_moe(n1, fm, pr[1][0], pr[1][1], pr[1][2], pr[1][3], off, tok, wt[1], 1, lat, o2, clamp)) return -1;
+        if (n1 && nano_igpu_submit(1, n1, pr[1][0], wt[1], n0 ? NULL : lat, clamp)) return -1;
+        return nano_igpu_finish(out) ? -1 : 0;
+    }
+    if (n0) { if (nano_moe(n0, fm, pr[0][0], pr[0][1], pr[0][2], pr[0][3], off, tok, wt[0], 1, lat, out, clamp)) return -1; }
+    else memset(out, 0, 768 * sizeof(float));
+    /* The experts still on their way: each group that has arrived is computed while the rest are read (it used to
+     * wait for all of them first). NANO_OVERLAP=1; measured no faster on new text, so off by default. */
+    static int ovl = -1;
+    if (ovl < 0) { const char *v = getenv("NANO_OVERLAP"); ovl = v ? atoi(v) : 0; }
+    while (n1) {
+        float o2[768], wg[16];
+        int ng = 0, rest = 0;
+        for (int i = 0; i < n1; i++) {
+            slot_t *s = wait[i];
+            if (ovl) poll(s);
+            if (ovl && s->state != 2 && (ng || i < n1 - 1)) { wait[rest] = s; wt[1][rest++] = wt[1][i]; continue; }
+            if (s->state != 2 && wait_slot(s)) return -2;
+            const uint8_t *b = s->buf + s->delta;
+            pr[1][0][ng] = b; pr[1][1][ng] = b + W1S; pr[1][2][ng] = b + W2Q; pr[1][3][ng] = b + W2S;
+            wg[ng++] = wt[1][i];
+        }
+        if (!ng) { if (wait_slot(wait[0])) return -2; continue; }
+        if (nano_moe(ng, fm, pr[1][0], pr[1][1], pr[1][2], pr[1][3], off, tok, wg, 1, lat, o2, clamp)) return -1;
         for (int c = 0; c < 768; c++) out[c] += o2[c];
+        n1 = rest;
     }
     return 0;
 }
