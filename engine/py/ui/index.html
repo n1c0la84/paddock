@@ -822,7 +822,7 @@ async function post(url, body) {
 async function loadInfo() {
   try { st.info = await (await fetch("/api/info")).json(); } catch (e) { setEngine(null); setTimeout(loadInfo, 3000); return; }
   const i = st.info;
-  $("modelname").textContent = i.model + (i.variant && i.variant !== "normal" ? " · " + i.variant : "");
+  $("modelname").textContent = i.model + (i.variant === "uncensored" ? " · uncensored" : "");
   setEngine(i.sched);
   $("mic").hidden = !(i.voice && i.voice.available);
   renderVariant();
@@ -1080,16 +1080,17 @@ async function lanSection(s) {
 }
 /* The model variant is the engine's, so it applies to every chat; a switch reloads the engine (about a minute). */
 const NO_OVERLAY = "Non disponibile: manca l'overlay uncensored. Indicalo in paddock.ini (uncensored=…) oppure avvia il server con --uncensored FILE.";
-const NO_CYBER = "Non disponibile: manca l'overlay cyber. Indicalo in paddock.ini (cyber=…) oppure avvia il server con --cyber FILE.";
 const NO_NANO = "Non disponibile: manca la cartella dei pesi di Nano. Indicala in paddock.ini (nano=…) oppure avvia il server con --nano CARTELLA.";
+const NO_NANO_UNC = "Non disponibile: manca la modifica uncensored di Nano (abliteration_edit.safetensors in uncensored_edit accanto alla cartella di Nano, oppure --nano-edit FILE).";
+/* Qwen4 is served uncensored only: the base ("normal") shows up just when the uncensored overlay is missing. */
 const VARIANTS = () => [
-  { v: "normal", s: "Normale", l: "Modello normale", icon: "#i-chip", d: "Qwen4 così com'è, con i suoi filtri." },
-  { v: "uncensored", s: "Uncensored", l: "Modello uncensored", icon: "#i-unlock",
-    d: st.info && st.info.uncensored_available ? "Risponde senza i filtri del modello." : NO_OVERLAY },
-  { v: "cyber", s: "Cyber", l: "Modello cyber", icon: "#i-term",
-    d: st.info && st.info.cyber_available ? "Addestrato su sicurezza informatica e uso di strumenti, senza filtri. Un po' più lento." : NO_CYBER },
+  ...((st.info || {}).uncensored_available ? [] : [{ v: "normal", s: "Qwen4", l: "Qwen4", icon: "#i-chip", d: "Qwen4 così com'è: manca l'overlay uncensored." }]),
+  { v: "uncensored", s: "Qwen4", l: "Qwen4 uncensored", icon: "#i-unlock",
+    d: st.info && st.info.uncensored_available ? "Qwen4 senza i filtri del modello." : NO_OVERLAY },
   { v: "nano", s: "Nano", l: "Mistral 5 Nano", icon: "#i-chip",
-    d: st.info && st.info.nano_available ? "Altro modello (95B, esperti letti dal disco quando servono): più lento, contesto fino a 8192 token." : NO_NANO }];
+    d: st.info && st.info.nano_available ? "Altro modello (95B, esperti letti dal disco quando servono): contesto fino a 32768 token." : NO_NANO },
+  { v: "nano_unc", s: "Nano unc.", l: "Mistral 5 Nano uncensored", icon: "#i-unlock",
+    d: st.info && st.info.nano_unc_available ? "Nano con la direzione dei rifiuti tolta dai pesi (NemoChonk-Nano-95B-A7B-Uncensored)." : NO_NANO_UNC }];
 const variantAvailable = (v) => v === "normal" || !!(st.info || {})[v + "_available"];
 function renderVariant() {
   const b = $("o-variant"), i = st.info || {}, cur = VARIANTS().find((x) => x.v === (i.variant || "normal")) || VARIANTS()[0];
@@ -1103,15 +1104,15 @@ $("o-variant").onclick = (e) => menu(e.currentTarget, "Modello · vale per tutte
 async function switchVariant(v) {
   const i = st.info || {};
   if ((i.variant || "normal") === v || st.switching) return;
-  if (!variantAvailable(v)) { toast(v === "cyber" ? NO_CYBER : v === "nano" ? NO_NANO : NO_OVERLAY, 7000); return; }
-  if (!confirm(v === "uncensored" ? "Caricare il modello uncensored? Il motore si ricarica (circa un minuto) e poi risponde senza i filtri del modello."
-             : v === "cyber" ? "Caricare il modello cyber? Il motore si ricarica (circa un minuto) e poi risponde con la variante addestrata su sicurezza informatica, senza filtri."
-             : v === "nano" ? "Caricare Mistral 5 Nano al posto di Qwen4? Il motore si ricarica (circa un minuto). Nano è più lento (circa 5 token/s) e ha un contesto di 8192 token."
-                             : "Tornare al modello normale? Il motore si ricarica (circa un minuto).")) return;
+  if (!variantAvailable(v)) { toast(v === "nano" ? NO_NANO : v === "nano_unc" ? NO_NANO_UNC : NO_OVERLAY, 7000); return; }
+  if (!confirm(v === "uncensored" ? "Caricare Qwen4 uncensored? Il motore si ricarica (circa un minuto)."
+             : v === "nano" ? "Caricare Mistral 5 Nano? Il motore si ricarica (circa un minuto). Nano ha un contesto di 32768 token."
+             : v === "nano_unc" ? "Caricare Mistral 5 Nano uncensored? Il motore si ricarica (circa un minuto) e poi risponde senza i filtri del modello. Contesto di 32768 token."
+                                : "Caricare Qwen4? Il motore si ricarica (circa un minuto).")) return;
   closeMenu();
   st.switching = true; renderVariant();
   toast("Ricarico il motore: le chat in corso finiscono prima", 4000);
-  try { const r = await post("/api/variant", { variant: v }); toast(`Modello ${v === "normal" ? "normale" : v} caricato in ${String(r.seconds).replace(".", ",")} s`, 4000); }
+  try { const r = await post("/api/variant", { variant: v }); toast(`${(VARIANTS().find((x) => x.v === v) || { l: v }).l} caricato in ${String(r.seconds).replace(".", ",")} s`, 4000); }
   catch (e) { toast("Cambio non riuscito: " + e.message, 6000); }
   st.switching = false; await loadInfo(); renderVariant();
 }

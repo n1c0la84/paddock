@@ -17,10 +17,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 NANO = os.path.join(HERE, "..", "nano")
 sys.path.insert(0, NANO)
 os.environ.setdefault("NANO_CORES", "3")                   # the CPU experts on the P cores and their second threads
-# the trunk in e2m1 with a bf16 scale per 32 (GEMV against int8 x, dp4a), except w2 which stays FP8: no measurable loss
+# the whole trunk in e2m1 with a bf16 scale per 32 (GEMV against int8 x, dp4a), w2 included: 1.0662 bit/byte
+# against 1.0687 with w2 in FP8 (eval_bpb.py), and ~0.9 ms less GPU per token
 os.environ.setdefault("GRID", "fp4")
 os.environ.setdefault("TRUNK4", "all")
-os.environ.setdefault("TRUNK4X", "w2.weight")
+os.environ.setdefault("TRUNK4X", "none")
+NANO_POS = 32768                                            # positions of the attention caches (bf16, ~0.34 GB)
 import nano_ref as R, nano_gen as G, nano_graph as NG      # noqa: E402
 import nano_one as NO                                       # noqa: E402
 
@@ -34,11 +36,22 @@ EFFORT = re.compile(r"^Reasoning effort is set to (\w+)\.")
 CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
 
 
+_BLOCKED0 = {k: set(v) for k, v in R.BLOCKED.items()}    # the default block, put back after the uncensored variant
+
 class NanoEngine:
     MAX_SNAPS = 3
 
-    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True):
+    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None):
         self.qtok = qtok
+        # edit: the abliteration of NemoChonk-Nano-95B-A7B-Uncensored (abliteration_edit.safetensors), applied to the
+        # residual writers at load (nano_fast._edit_map). It was made on the model as released, so no expert is
+        # blocked with it; without it the default block (BLOCK_EXPERTS) is back
+        if edit:
+            os.environ["NANO_EDIT"] = edit
+            R.BLOCKED.clear()
+        else:
+            os.environ.pop("NANO_EDIT", None)
+            R.BLOCKED.clear(); R.BLOCKED.update(_BLOCKED0)
         self.tk = R.Tekken(os.path.join(nano_dir, "tekken.json"))
         sp = self.tk.special
         self.S = sp
@@ -47,16 +60,19 @@ class NanoEngine:
         # CUDA graph per token (nano_one.Fused); else the official files through the older engine
         mexp = os.path.join(os.path.dirname(os.path.abspath(nano_dir)), "nano_m")
         if os.path.exists(os.path.join(mexp, "experts_m.json")):
-            self.g = NO.Fused(nano_dir, max_pos=8192, threads=12, mexp=mexp)
-            # experts in VRAM (--nano-gpu-experts) gain ~1 ms now that the CPU runs during the mixers, and take the VRAM
-            # a long context needs: none by default
+            torch.set_num_threads(1)         # torch's CPU ops are tiny here: its thread pool only competes with the experts'
+            self.g = NO.Fused(nano_dir, max_pos=NANO_POS, threads=12, mexp=mexp)
+            # experts in VRAM (--nano-gpu-experts, 32 per layer by default): the exact output head lives in mapped host
+            # memory, which leaves room for them next to 32k positions of attention caches
         else:
-            self.g = NG.Graphed(nano_dir, max_pos=8192)
+            self.g = NG.Graphed(nano_dir, max_pos=NANO_POS)
         msg = self.g.prepare(gpu_experts=gpu_experts, ram_gb=ram_gb)
         if hasattr(self.g.lib, "nano_set_skip"):
             self.g.lib.nano_set_skip(7)      # the three lowest-ranked experts are not waited for when still on the disk
         if verbose:
             print("nano: " + msg, flush=True)
+            if edit:
+                print("nano: variante uncensored, %d matrici modificate (%s)" % (getattr(self.g, "edited", 0), os.path.basename(edit)), flush=True)
             nb = sum(map(len, R.BLOCKED.values()))
             print("nano: %d esperti bloccati su %d layer (BLOCK_EXPERTS)" % (nb, len(R.BLOCKED)) if nb else
                   "nano: nessun esperto bloccato", flush=True)
@@ -180,7 +196,7 @@ class NanoEngine:
     def _sample(self, lg):
         temp = self._smp[0] if self._smp else 1.0
         if temp <= 0:
-            return int(lg.argmax())
+            return G.argmax(lg)
         return G.sample(lg, self.gen, temp=1.0)        # Mistral's recommended sampling for Nano (min-p 0.005)
 
     # ------------------------------------------------------------ Qwen text -> Nano ids

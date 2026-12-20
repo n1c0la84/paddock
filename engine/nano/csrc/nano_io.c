@@ -196,12 +196,30 @@ static volatile LONG ioq_head[2], ioq_tail[2];
 static HANDLE io_sem[2], io_thread, io_thread2, io_more[8];
 static int g_iodemand = -1;
 static int g_iothread = -1;
+/* The logical CPUs of the cores with efficiency class 0 when the machine has more than one class (hybrid), else 0. The
+ * low-power E cores (a class-0 core outside the ring, e.g. CPUs 20-21) are included: they only issue reads. */
+static DWORD_PTR e_core_mask(void) {
+    DWORD n = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &n);
+    uint8_t *b = malloc(n);
+    if (!b || !GetLogicalProcessorInformationEx(RelationProcessorCore, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)b, &n)) { free(b); return 0; }
+    DWORD_PTR m0 = 0; int hi = 0;
+    for (DWORD o = 0; o < n; ) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *x = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(b + o);
+        if (x->Processor.EfficiencyClass == 0) m0 |= x->Processor.GroupMask[0].Mask; else hi = 1;
+        o += x->Size;
+    }
+    free(b);
+    return hi ? m0 : 0;
+}
+
 static DWORD WINAPI io_main(LPVOID arg) {
     const int qi = (int)(INT_PTR)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    {   /* off the P cores the expert threads use: an E core (logical CPUs 12..19 here), unless NANO_IOMASK says otherwise */
+    {   /* off the P cores the expert threads use: the E cores of the lowest efficiency class (found at run time; CPUs
+         * 2..9 on the Core Ultra 9 185H, whose P cores are 0-1 and 10-19), unless NANO_IOMASK says otherwise (0: anywhere) */
         const char *m = getenv("NANO_IOMASK");
-        const DWORD_PTR mask = m ? (DWORD_PTR)_strtoui64(m, NULL, 0) : (DWORD_PTR)0;
+        DWORD_PTR mask = m ? (DWORD_PTR)_strtoui64(m, NULL, 0) : e_core_mask();
         if (mask) SetThreadAffinityMask(GetCurrentThread(), mask);
     }
     for (;;) {
@@ -220,7 +238,9 @@ static DWORD WINAPI io_main(LPVOID arg) {
 static int g_async;
 static int g_skip_rank = 64;
 static int64_t st_skip;
+static int g_skip_miss;          /* 1: an expert of rank >= g_skip_rank that is not in the cache is not even read */
 EXPORT void nano_set_skip(int rank) { g_skip_rank = rank; }
+EXPORT void nano_set_skip_miss(int on) { g_skip_miss = on; }
 EXPORT int64_t nano_skip_count(void) { int64_t r = st_skip; st_skip = 0; return r; }          /* set around the read-ahead: those reads go through the I/O thread, demand reads do not */
 static slot_t *issue(int L, int e, slot_t *s) {
     if (!s) return NULL;
@@ -303,6 +323,24 @@ EXPORT int nano_io_fill(const int *Ls, const int *es, int n, int depth) {
     return k;
 }
 
+/* The prefill's admission: expert (L, e), whose bytes are at src (an unbuffered read of the prefill), into the cache as
+ * the most recent, in place of the least recent slot that layer L does not use; already there: only made the most
+ * recent. src NULL: only that refresh. Returns 1 when copied, 0 when not needed, -1 without a free slot. */
+EXPORT int nano_io_admit(int L, int e, const uint8_t *src) {
+    const int i = slot_of[L][e];
+    if (i >= 0) { use(&slots[i]); return 0; }
+    if (!src) return 0;
+    slot_t *s = victim(L);
+    if (!s) return -1;
+    if (s->L >= 0) slot_of[s->L][s->e] = -1;
+    s->delta = 0;
+    memcpy(s->buf, src, (size_t)EXP_BYTES);
+    s->L = L; s->e = e; s->state = 2; s->pre = 0;
+    slot_of[L][e] = (int)(s - slots);
+    use(s);
+    return 1;
+}
+
 /* The expert's bytes when it is in the cache and ready (for the prefill), else NULL. */
 EXPORT const uint8_t *nano_io_where(int L, int e) {
     int i = slot_of[L][e];
@@ -324,9 +362,12 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
     for (int j = 0; j < topk && j < 16; j++) {
         int e = (int)pack[j];
         if (tab[L][e].gpu) continue;
+        int rk = 0;                            /* the expert's rank by routing weight (0 = the heaviest) */
+        for (int q = 0; q < topk && q < 16; q++) rk += wts[q] > wts[j] || (wts[q] == wts[j] && q < j);
         int i = slot_of[L][e];
         slot_t *s = i >= 0 ? &slots[i] : NULL;
         if (s) { poll(s); if (s->state == 2) st_hit++; else st_inflight++; if (s->pre) { st_pre_used++; s->pre = 0; } }
+        else if (g_skip_miss && rk >= g_skip_rank) { st_skip++; continue; }
         else s = issue(L, e, victim(L));
         if (!s) return -3;
         use(s);
@@ -334,7 +375,7 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
             const uint8_t *b = s->buf + s->delta;
             pr[0][0][n0] = b; pr[0][1][n0] = b + W1S; pr[0][2][n0] = b + W2Q; pr[0][3][n0] = b + W2S;
             wt[0][n0++] = wts[j];
-        } else if (j >= g_skip_rank) {
+        } else if (rk >= g_skip_rank) {
             st_skip++;                         /* a low-ranked expert still on its way from the disk: not waited for */
         } else {
             wait[n1] = s; wt[1][n1++] = wts[j];
@@ -343,7 +384,10 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
     g_async = 1;
     if (g_next >= 0) {                     /* read ahead what the lookahead router expects in the next layer */
         const float *pred = pack + 2 * topk + 768;
-        for (int j = 0; j < topk && j < 16; j++) {
+        static int npre_env = -2;
+        if (npre_env == -2) { const char *v = getenv("NANO_NPRE"); npre_env = v ? atoi(v) : -1; }
+        const int npre = npre_env > 0 ? npre_env : g_skip_miss && g_skip_rank < topk ? g_skip_rank : topk;   /* those skipped anyway: not read ahead */
+        for (int j = 0; j < npre && j < 16; j++) {
             const int e = (int)pred[j];
             if (e < 0 || e >= NE || tab[g_next][e].gpu || slot_of[g_next][e] >= 0) continue;
             slot_t *s = issue(g_next, e, victim2(L, g_next));
@@ -351,7 +395,7 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         }
         if (g_next2 >= 0) {
             const float *pred2 = pack + 3 * topk + 768;
-            for (int j = 0; j < topk && j < 16; j++) {
+            for (int j = 0; j < npre && j < 16; j++) {
                 const int e = (int)pred2[j];
                 if (e < 0 || e >= NE || tab[g_next2][e].gpu || slot_of[g_next2][e] >= 0) continue;
                 slot_t *s = issue(g_next2, e, g_next2 == g_next ? victim2(L, g_next) : victim3(L, g_next, g_next2));
@@ -459,6 +503,7 @@ EXPORT void nano_token_stats(double *out) {
     out[0] = (double)tk_wait / f.QuadPart; out[1] = (double)tk_cpu / f.QuadPart; tk_wait = tk_cpu = 0;
     out[2] = (double)tk_stall / f.QuadPart; out[3] = (double)n_stall; tk_stall = n_stall = 0;
 }
+void nano_cache_warm(int n, const uint8_t *const *p, const size_t *len, volatile unsigned *flag, unsigned want);
 EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned tick, const float *packs, int pstride,
                       float *outs, int ostride, int topk, float clamp) {
     LARGE_INTEGER f, t0, t;
@@ -467,6 +512,23 @@ EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned 
     for (int n = 0; n < nl; n++) {
         const unsigned want = tick + (unsigned)n + 1;
         QueryPerformanceCounter(&t0);
+        static int nwarm = -1;
+        if (nwarm < 0) { const char *v = getenv("NANO_WARM"); nwarm = v ? atoi(v) : 0; }
+        if (n > 0 && nwarm > 0 && pstride >= 3 * topk + 768 && (int)(flags[0] - want) < 0) {
+            /* while the GPU runs up to this MoE's router: the experts the lookahead router expects here, from RAM into
+             * the caches (w1 only, the first read) */
+            const float *pred = packs + (size_t)(n - 1) * pstride + 2 * topk + 768;
+            const uint8_t *wp[16]; size_t wl[16]; int nw = 0;
+            const int L = Ls[n];
+            for (int j = 0; j < topk && j < 16 && nw < nwarm; j++) {
+                const int e = (int)pred[j];
+                if (e < 0 || e >= NE || tab[L][e].gpu) continue;
+                const int i = slot_of[L][e];
+                if (i < 0 || slots[i].state != 2) continue;
+                wp[nw] = slots[i].buf + slots[i].delta; wl[nw++] = (size_t)W2Q;
+            }
+            nano_cache_warm(nw, wp, wl, flags, want);
+        }
         while ((int)(flags[0] - want) < 0) {
             _mm_pause();
             QueryPerformanceCounter(&t);
@@ -478,7 +540,10 @@ EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned 
         g_next = (n + 1 < nl && g_prefetch) ? Ls[n + 1] : -1;
         g_next2 = (n + 2 < nl && g_prefetch == 2 && pstride >= 4 * topk + 768) ? Ls[n + 2] :
                   (g_prefetch == 3 && g_next >= 0 && pstride >= 4 * topk + 768) ? g_next : -1;   /* 3: pred2 = next layer's 11th..20th */
-        if (!ret) ret = nano_layer(Ls[n], packs + (size_t)n * pstride, topk, outs + (size_t)n * ostride, clamp);
+        static int skipcpu = -1;
+        if (skipcpu < 0) skipcpu = getenv("NANO_SKIPCPU") != NULL;      /* measurement only: the GPU alone */
+        if (skipcpu) memset(outs + (size_t)n * ostride, 0, 768 * sizeof(float));
+        else if (!ret) ret = nano_layer(Ls[n], packs + (size_t)n * pstride, topk, outs + (size_t)n * ostride, clamp);
         g_next = g_next2 = -1;
         QueryPerformanceCounter(&t0);
         tk_cpu += t0.QuadPart - t.QuadPart;

@@ -160,27 +160,64 @@ class Gen:
         return torch.einsum("s,tsd->td", torch.sigmoid(self.g(prefix + ".read_logit")), S)
 
     def write(self, S, U, prefix):
+        Q = self.abl("write", prefix, U)
+        if Q is not None:
+            U = U - (U @ Q.T) @ Q
         wr = 2 * torch.sigmoid(self.g(prefix + ".write_logit"))
         ret = 1 - self.m.max_forget * torch.sigmoid(-self.g(prefix + ".discount.retention_logit"))
         S = S * ret[None, :, None] + U[:, None, :] * wr[None, :, None]
-        d = self.abl_dir(prefix, S)
-        return S if d is None else R.ablate(S, d)
+        Q = self.abl("state", prefix, S)
+        return S if Q is None else R.ablate(S, Q)
 
-    def abl_dir(self, prefix, S):
-        """This writer's ablation basis Q [r, ns*C] (R.ABLATE_DIRS) on S's device and dtype, or None."""
+    def rn(self, S, prefix, normw):
+        """norm(read(S)), then the 'read' ablation of this reader."""
+        x = self.norm(self.read(S, prefix), normw)
+        Q = self.abl("read", prefix, x)
+        return x if Q is None else x - (x @ Q.T) @ Q
+
+    def _abl_build(self):
+        """The ablation bases of R.ABLATE_MODE: {'state': {writer: [r, ns*C]}, 'write': {writer: [r, C]},
+        'read': {reader: [r, C]}}, float32 on the CPU, each scaled by sqrt(ABLATE_ALPHA)."""
+        src = R.ablate_dirs(self.m.blocks)
+        c = {"state": src if "state" in R.ABLATE_MODE else {}, "write": {}, "read": {}}
+        if not src:
+            return c
+        a, ns = math.sqrt(R.ABLATE_ALPHA), self.m.ns
+        f = lambda n: self.g(n).float().cpu()
+        if "write" in R.ABLATE_MODE:
+            for n, Q in src.items():
+                u = (Q.reshape(len(Q), ns, -1) / a * (2 * torch.sigmoid(f(n + ".write_logit")))[None, :, None]).sum(1)
+                q = R.ortho(u)
+                if len(q):
+                    c["write"][n] = q * a
+        if "read" in R.ABLATE_MODE:
+            names = R.writer_order(self.m.blocks)
+            for p, nw, k in R.reader_order(self.m.blocks):
+                Q = src.get(names[k]) if k >= 0 else None
+                if Q is None:
+                    continue
+                u = (Q.reshape(len(Q), ns, -1) / a * torch.sigmoid(f(p + ".read_logit"))[None, :, None]).sum(1) * f(nw)[None]
+                q = R.ortho(u)
+                if len(q):
+                    c["read"][p] = q * a
+        return c
+
+    def abl(self, kind, prefix, like):
+        """The ablation basis of this kind ('state', 'write', 'read') for this writer or reader, on like's device and
+        dtype, or None."""
         c = self.__dict__.get("_ablc")
         if c is None:
-            c = self._ablc = {"src": R.ablate_dirs(self.m.blocks)}
-        if not c["src"]:
+            c = self._ablc = {"src": self._abl_build()}
+        if not c["src"][kind]:
             return None
-        k = (prefix, S.device, S.dtype)
-        d = c.get(k)
-        if d is None:
-            d = c["src"].get(prefix)
-            if d is None:
+        k = (kind, prefix, like.device, like.dtype)
+        Q = c.get(k)
+        if Q is None:
+            Q = c["src"][kind].get(prefix)
+            if Q is None:
                 return None
-            d = c[k] = d.to(S.device, S.dtype)
-        return d
+            Q = c[k] = Q.to(like.device, like.dtype)
+        return Q
 
     def norm(self, x, name):
         return R.rmsnorm(x, self.g(name), self.m.eps)
@@ -311,12 +348,12 @@ class Gen:
         for i, kind, jj, fk in self.m.blocks:
             j = i if fk == "E" else jj
             if fk == "E":
-                shortcut = self.norm(self.read(S, f"layers.{j}.shortcut_moe_reader"), f"layers.{j}.shortcut_moe_pre_norm.weight")
-            h = self.norm(self.read(S, f"layers.{i}.attention_connection.reader"), f"layers.{i}.attention_norm.weight")
+                shortcut = self.rn(S, f"layers.{j}.shortcut_moe_reader", f"layers.{j}.shortcut_moe_pre_norm.weight")
+            h = self.rn(S, f"layers.{i}.attention_connection.reader", f"layers.{i}.attention_norm.weight")
             y = self.gdp(h, i) if kind == "M" else self.mqa(h, i)
             S = self.write(S, y, f"layers.{i}.attention_connection.writer")
             if j is not None:
-                f = self.norm(self.read(S, f"layers.{j}.ffn_connection.reader"), f"layers.{j}.ffn_norm.weight")
+                f = self.rn(S, f"layers.{j}.ffn_connection.reader", f"layers.{j}.ffn_norm.weight")
                 u = self.moe(shortcut, f, j) if fk == "E" else \
                     self.ffn(f, f"layers.{j}.ffn.ffn.w1.weight", f"layers.{j}.ffn.ffn.w2.weight")
                 S = self.write(S, u, f"layers.{j}.ffn_connection.writer")
@@ -338,10 +375,20 @@ def sample(logits, gen, temp=1.0, min_p=0.005):
     """Mistral's recommended sampling for Nano: temperature 1.0, top-p 1.0, min-p 0.005."""
     # p >= min_p * max(p)  <=>  logit >= max(logit) + temp * ln(min_p): the same tokens and, renormalized over them,
     # the same probabilities, without a softmax over the whole vocabulary (7.7 ms -> well under 1 ms per token)
-    lg = logits.reshape(-1).float()
-    idx = torch.nonzero(lg >= lg.max() + temp * math.log(min_p)).reshape(-1)
-    p = torch.softmax(lg[idx] / temp, -1)
-    return int(idx[torch.multinomial(p, 1, generator=gen)])
+    # in numpy: torch's nonzero over 262144 values costs ~1.4 ms on this CPU, numpy ~0.1 ms
+    lg = logits.reshape(-1)
+    lg = (lg.float() if lg.dtype != torch.float32 else lg).numpy() if isinstance(lg, torch.Tensor) else np.asarray(lg, np.float32)
+    m = float(lg.max())
+    idx = np.flatnonzero(lg >= m + temp * math.log(min_p))
+    p = np.exp((lg[idx].astype(np.float64) - m) / temp)
+    u = float(torch.rand(1, generator=gen)) * p.sum()
+    return int(idx[min(int(np.searchsorted(np.cumsum(p), u, side="right")), len(idx) - 1)])
+
+
+def argmax(logits):
+    """The greedy token: numpy's argmax (torch's on the CPU takes ~4 ms over 262144 values here, numpy ~0.07)."""
+    lg = logits.reshape(-1)
+    return int(np.argmax(lg.numpy() if isinstance(lg, torch.Tensor) else lg))
 
 
 def chat_ids(tok, user, effort="high"):

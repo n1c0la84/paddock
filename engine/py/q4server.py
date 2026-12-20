@@ -21,8 +21,10 @@ import jinja2  # noqa: E402
 
 # context sizes the GUI offers: the attention caches take about 48 KB of VRAM a token, and an 8 GB GPU cannot
 # allocate much more than 64k next to the trunk (a failed allocation would end the process)
-VARIANTS = ("normal", "uncensored", "cyber", "nano")   # the base, overlays given with --uncensored / --cyber, Mistral 5 Nano (--nano)
-NANO_CTX = 7680           # context while Nano is loaded: its decode graphs hold 8192 positions (q4nano.py), and its
+VARIANTS = ("normal", "uncensored", "nano", "nano_unc")   # Qwen4 (the base only when --uncensored is missing), its
+                                                         # uncensored overlay, Mistral 5 Nano (--nano) and Nano uncensored (--nano-edit)
+is_nano = lambda v: v.startswith("nano")
+NANO_CTX = 32256          # context while Nano is loaded: its caches hold 32768 positions (q4nano.py), and its
                           # tokenizer can need a few more tokens than Qwen4's for the same conversation
 CTX_CHOICES = (8192, 16384, 32768, 65536)
 API_THINKING = ("auto", "on", "off")              # the API's reasoning: as the client asks, always, never
@@ -332,9 +334,9 @@ class Server:
         # HF's {% generation %} blocks only mark assistant tokens for training masks
         tpl = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", self.tok.chat_template)
         self.template = env.from_string(tpl)
-        self.variant = args.variant if self._overlay_for(args.variant) else "normal"
+        self.variant = args.variant if self._overlay_for(args.variant) else ("uncensored" if args.uncensored else "normal")
         self.qwen_ctx = args.ctx
-        if self.variant == "nano":
+        if is_nano(self.variant):
             args.ctx = min(args.ctx, NANO_CTX)
         self.api_thinking, self.api_effort = args.api_thinking, args.api_effort
         self._set_override_env(self.variant)
@@ -381,9 +383,10 @@ class Server:
 
     def _new_engine(self):
         a = self.args
-        if self.variant == "nano":    # Mistral 5 Nano through the Qwen4-format adapter (q4nano.py)
+        if is_nano(self.variant):    # Mistral 5 Nano through the Qwen4-format adapter (q4nano.py)
             import q4nano
-            return q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts)
+            return q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts,
+                                     edit=a.nano_edit if self.variant == "nano_unc" else None)
         e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve, parallel=0 if a.mtp else a.parallel)
         if self.cache:            # states are valid only for the same weights and context size
             self.cache.tag = "st2|%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
@@ -394,16 +397,17 @@ class Server:
 
     @property
     def model_name(self):
-        return "NemoChonk-Nano-95B-A7B" if self.variant == "nano" else self.qwen_name
+        return {"nano": "NemoChonk-Nano-95B-A7B", "nano_unc": "NemoChonk-Nano-95B-A7B-Uncensored"}.get(self.variant, self.qwen_name)
 
     def _overlay_for(self, variant):
-        """Overlay GGUF of a variant: --uncensored or --cyber; None for normal or when the file was not given.
-        For nano: the folder of its weights (--nano)."""
-        return {"uncensored": self.args.uncensored, "cyber": self.args.cyber, "nano": self.args.nano}.get(variant)
+        """Overlay GGUF of a variant: --uncensored; None for normal or when the file was not given.
+        For nano: the folder of its weights (--nano); for nano_unc that folder when the edit (--nano-edit) is there too."""
+        a = self.args
+        return {"uncensored": a.uncensored, "nano": a.nano, "nano_unc": a.nano if a.nano_edit else None}.get(variant)
 
     def _set_override_env(self, variant):
         """The engine reads Q4E_OVERRIDE when it loads: --override always, plus the variant's overlay."""
-        parts = [p for p in (self.args.override, self._overlay_for(variant)) if p and variant != "nano"]
+        parts = [p for p in (self.args.override, self._overlay_for(variant)) if p and not is_nano(variant)]
         if parts:
             os.environ["Q4E_OVERRIDE"] = ";".join(parts)
         else:
@@ -421,11 +425,11 @@ class Server:
 
     def _reload(self, variant=None, ctx=None):
         variant, ctx = variant or self.variant, ctx or self.args.ctx
-        if variant == "nano" and self.variant != "nano":      # Qwen4's context is kept for the way back
+        if is_nano(variant) and not is_nano(self.variant):      # Qwen4's context is kept for the way back
             self.qwen_ctx, ctx = self.args.ctx, min(ctx, NANO_CTX)
-        elif variant != "nano" and self.variant == "nano":
+        elif not is_nano(variant) and is_nano(self.variant):
             ctx = self.qwen_ctx
-        elif variant == "nano":
+        elif is_nano(variant):
             ctx = min(ctx, NANO_CTX)
         if variant == self.variant and ctx == self.args.ctx:
             return
@@ -455,7 +459,7 @@ class Server:
         if self.args.ini and os.name == "nt":    # paddock.exe starts with the settings chosen last
             ini = os.path.abspath(self.args.ini)
             ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "variant", variant, ini)
-            ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "ctx", str(self.qwen_ctx if variant == "nano" else ctx), ini)
+            ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "ctx", str(self.qwen_ctx if is_nano(variant) else ctx), ini)
 
     def render(self, req):
         kw = {"messages": _template_messages(req["messages"]), "add_generation_prompt": True}
@@ -736,8 +740,8 @@ def make_handler(srv):
                     "model": srv.model_name, "ctx": srv.args.ctx, "ctx_choices": CTX_CHOICES, "mtp": srv.engine.mtp,
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
-                    "cyber_available": bool(srv.args.cyber),
                     "nano_available": bool(srv.args.nano),
+                    "nano_unc_available": bool(srv.args.nano and srv.args.nano_edit),
                     "api_thinking": srv.api_thinking, "api_effort": srv.api_effort,
                     "parallel": srv.engine.par.n if srv.engine.par is not None else 0,
                     "sched": srv.sched.status(), "kv_cache": srv.cache.info() if srv.cache else None,
@@ -1043,7 +1047,7 @@ def make_handler(srv):
                 v = req.get("variant")
                 if v not in VARIANTS:
                     return self._json(400, {"error": {"message": "variant must be one of " + ", ".join(VARIANTS)}})
-                if v != "normal" and not srv._overlay_for(v):
+                if (v != "normal" and not srv._overlay_for(v)) or (v == "normal" and srv.args.uncensored):
                     return self._json(400, {"error": {"message": "nessun overlay %s: avvia il server con --%s FILE" % (v, v)}})
                 try:
                     t0 = time.time()
@@ -1184,12 +1188,9 @@ def main():
     ap.add_argument("--sessions", default=os.path.join(os.path.expanduser("~"), ".paddock", "sessions"),
                     help="where GUI chats are saved")
     ap.add_argument("--uncensored", default=None,
-                    help="overlay GGUF of an uncensored variant: the GUI can switch between normal and uncensored "
-                         "(the model is reloaded, about a minute)")
-    ap.add_argument("--cyber", default=None,
-                    help="overlay GGUF of a cybersecurity variant (e.g. Flux-35B-A3B-CyberAgent from gguf_overlay.py), "
-                         "a third choice of the GUI's model switch")
-    ap.add_argument("--variant", choices=VARIANTS, default="normal",
+                    help="overlay GGUF of the uncensored variant: Qwen4 as served (the base alone only without it)")
+    ap.add_argument("--cyber", default=None, help=argparse.SUPPRESS)      # removed variant: still accepted, ignored
+    ap.add_argument("--variant", choices=VARIANTS + ("cyber",), default="nano_unc",
                     help="variant loaded at start, when its overlay (or for nano its folder) is given")
     ap.add_argument("--mcp-config", default=os.path.join(os.path.expanduser("~"), ".paddock", "mcp.json"),
                     help="MCP servers for the agent, in Claude Desktop's format ({\"mcpServers\": {...}})")
@@ -1214,10 +1215,18 @@ def main():
     ap.add_argument("--nano", default=None,
                     help="folder of Mistral 5 Nano's official weights (NemoChonk-Nano-95B-A7B): serves Nano instead of "
                          "Qwen4 (-m still names the Qwen4 GGUF: its tokenizer is the server's internal format)")
-    ap.add_argument("--nano-ram", type=float, default=17.0, help="GB of RAM for Nano's paged expert cache")
-    ap.add_argument("--nano-gpu-experts", type=int, default=0, help="Nano experts per layer kept in VRAM (0: VRAM left free)")
+    ap.add_argument("--nano-edit", default=None,
+                    help="abliteration_edit.safetensors of NemoChonk-Nano-95B-A7B-Uncensored: the Nano uncensored variant "
+                         "(default: uncensored_edit/ next to the --nano folder, when there)")
+    ap.add_argument("--nano-ram", type=float, default=12.0, help="GB of RAM for Nano's paged expert cache (12: ~16 GB for the whole process, which leaves the other programs room on 32 GB; 17 made Windows trim the cache and the system lag)")
+    ap.add_argument("--nano-gpu-experts", type=int, default=32, help="Nano experts per layer kept in VRAM (0: VRAM left free)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+    if args.variant == "cyber":
+        args.variant = "uncensored"
+    if args.nano and not args.nano_edit:
+        p = os.path.join(os.path.dirname(os.path.abspath(args.nano)), "uncensored_edit", "abliteration_edit.safetensors")
+        args.nano_edit = p if os.path.exists(p) else None
     if args.mtp:
         os.environ["Q4E_MTP"] = "1"
     if args.experts >= 0 and "Q4E_EXPERTS" not in os.environ:

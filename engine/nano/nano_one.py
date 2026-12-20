@@ -8,7 +8,7 @@ go on. On the host one C call (nano_token) answers the 28 layers without touchin
 """
 import ctypes, math, os, threading, time
 import numpy as np, torch
-import nano_graph as NG
+import nano_graph as NG, nano_fast as NF
 import fp8gemv
 
 _G = fp8gemv._L
@@ -137,6 +137,8 @@ _G.nano_read_norm.argtypes = [_vp, _vp, _i, _vp, _f, _vp, _i, _vp]
 _G.nano_write.argtypes = [_vp, _vp, _vp, _vp, _i, _i, _vp]
 _G.nano_fill_streams.argtypes = [_vp, _vp, _i, _i, _vp]
 _G.nano_gemv_multi.argtypes = [_vp, _i, _vp, _i, _i, _i, _f, _vp, _f, _vp]
+_G.nano_gemv_e2.argtypes = [_vp, _i, _vp, _i, _i, _i, _f, _vp, _f, _vp]
+_G.nano_mq_decode.argtypes = [_vp] * 16
 _G.nano_gdp_conv.argtypes = [_vp, _vp, _vp, _vp, _i, _vp]
 _G.nano_gdp_norm.argtypes = [_vp, _vp, _i, _i, _vp, _vp, _vp, _vp, _vp, _vp, _i, _i, _vp]
 _G.nano_gdp_out.argtypes = [_vp, _vp, _vp, _f, _vp, _i, _i, _vp]
@@ -184,6 +186,13 @@ class Fused(One):
             w, s, rows, typ = e[1].data_ptr(), e[2].data_ptr(), e[1].shape[0], 0
         elif e[0] == "fp4":
             w, s, rows, typ = e[1].data_ptr(), e[2].data_ptr(), e[1].shape[0], int(e[3][0, 4].item()) >> 32
+        elif name.endswith(".gate.weight") and "wo_gate" not in name and os.environ.get("NANO_GATE16", "1") != "0":
+            # the router gate is bf16 in the checkpoint: kept so, half the bytes of float32 and the same values
+            k = ("bf16", name)
+            if k not in self.W:
+                self.W[k] = self._f32(name).to(torch.bfloat16).contiguous()
+            t = self.W[k]
+            w, s, rows, typ = t.data_ptr(), 0, t.shape[0], 4
         else:
             t = self._f32(name)
             w, s, rows, typ = t.data_ptr(), 0, t.shape[0], 1
@@ -223,13 +232,29 @@ class Fused(One):
             self.gx = {}
         V = self.p["vocab_size"]
         b["logits"] = Z(V)
+        # MQA decode work (nano_mq_decode): indexer scores, kept positions, chunk partials, output
+        b["mq_score"] = Z(self.max_pos); b["mq_idx"] = torch.zeros(2048, dtype=torch.int32, device=dev)
+        b["mq_cnt"] = torch.zeros(1, dtype=torch.int32, device=dev); b["mq_part"] = Z(32 * (32 + 4096)); b["mq_o"] = Z(4096)
         segs, self.calls = [], {}
 
+        self.e2 = set()                       # calls whose segments are all e2m1: the streaming kernel (k_gemv_e2)
+        use_e2 = os.environ.get("NANO_E2", "1") != "0"
+
+        # measured in one process (bench_ab.py): k_gemv_e2 only ties k_gemv_multi on mix and loses elsewhere (route
+        # 57 vs 34 us, sh1 60 vs 50, wo 27 vs 21, the act calls sh2 / f2 by 2-7x): only mix on it
+        e2x = set(os.environ.get("NANO_E2X", "sh2,f2,route,sh1,wo,f1,up").split(","))
+
         def call(key, items):
-            off = len(segs); rows = 0
+            off = len(segs); rows = 0; tys = []
             for name, y, add in items:
-                d, r = self._segdesc(name, y, add); segs.append(d); rows += r
+                d, r = self._segdesc(name, y, add); segs.append(d); rows += r; tys.append(d[4] >> 32)
             self.calls[key] = (off, len(items), rows)
+            if key[0] in e2x:
+                pass
+            elif use_e2 and all(t in (3, 5) for t in tys):
+                self.e2.add(key)
+            elif use_e2 and all(t in (1, 3, 4, 5) for t in tys) and key[0] in ("mix", "route"):   # float32 rows: no act, no norm
+                self.e2.add(key)
         z = b["z"]
         for i, kind, jj, fk in m.blocks:
             a = f"layers.{i}.attention."
@@ -245,10 +270,10 @@ class Fused(One):
             if fk == "E":
                 nxt = self.next_moe.get(j)
                 items = [(p + "gate.weight", b["logit"], None), (p + "routed_expert_down_proj.weight", b["lat"], None)]
-                if nxt is not None:
-                    items.append((f"layers.{nxt}.gate.weight", b["nlogit"], None))
+                if nxt is not None:      # the next layer's routing guess (read-ahead only): an e2m1 copy of its gate
+                    items.append((self._pred_gate(nxt), b["nlogit"], None))
                     n2 = self.next_moe.get(nxt)
-                    if n2 is not None and not self.pred_wide:
+                    if n2 is not None and not self.pred_wide and os.environ.get("NANO_PRED2", "0") != "0":   # only read-ahead mode 2 reads it
                         items.append((f"layers.{n2}.gate.weight", b["n2logit"], None))
                 call(("route", j), items)
                 call(("sh1", j), [(p + "shared_experts.w1.weight", b["hsh"], None)])
@@ -257,15 +282,11 @@ class Fused(One):
             else:
                 call(("f1", j), [(p + "ffn.ffn.w1.weight", b["h1"], None)])
                 call(("f2", j), [(p + "ffn.ffn.w2.weight", b["u"], None)])
-        call(("head",), [("output.weight", b["logits"], None)])
-        self.head2 = os.environ.get("NANO_HEAD2", "1") != "0"
-        if self.head2:                       # two-stage head: 4-bit screen, exact FP8 rows near the top
-            e = self._entry("output.weight")
-            self.h4 = head4(e[1], e[2])
-            self.h_state = torch.zeros(4, dtype=torch.int32, device=dev)
-            self.h_maxc = 4096
-            self.h_cand = torch.zeros(self.h_maxc, dtype=torch.int32, device=dev)
-            self.h_margin = float(os.environ.get("NANO_HEAD_MARGIN", "8"))
+        self.head2 = os.environ.get("NANO_HEAD2", "1") != "0" or getattr(self, "_hmap", None) is not None
+        if not self.head2:
+            call(("head",), [("output.weight", b["logits"], None)])
+        if self.head2:
+            self._head_split()
         self.segbuf = torch.tensor(segs, dtype=torch.int64, device=dev)
         # residual stream mixing weights
         self.rw, self.ww = {}, {}
@@ -277,8 +298,109 @@ class Fused(One):
             ret = (1 - m.max_forget * torch.sigmoid(-self._f32(base + ".discount.retention_logit"))).contiguous()
             self.ww[base] = (wr, ret)
 
+    def _head_split(self):
+        """Two-stage head: a 4-bit screen of every row, exact FP8 rows near the top (then in host memory)."""
+        if getattr(self, "h4", None) is None:
+            e = self._entry("output.weight")
+            self.h4 = head4(e[1], e[2])
+            self.h_state = torch.zeros(4, dtype=torch.int32, device=self.dev)
+            self.h_maxc = 4096
+            self.h_cand = torch.zeros(self.h_maxc, dtype=torch.int32, device=self.dev)
+            self.h_margin = float(os.environ.get("NANO_HEAD_MARGIN", "8"))
+        self._head_to_host()
+
+    def prepare(self, gpu_experts=0, ram_gb=17.0):
+        if os.environ.get("NANO_HEAD2", "1") != "0" and os.environ.get("NANO_HEADMAP", "1") != "0":
+            self.head_fp8 = True
+            self._entry("output.weight")
+            self._head_split()             # before the experts take the VRAM
+        r = super().prepare(gpu_experts, ram_gb)
+        # decode: a routed expert of weight rank >= NANO_SKIPR (7; 64 = never) that is neither in VRAM nor in the RAM
+        # cache is left out instead of read from the SSD (the routed sum goes through an RMSNorm, so the others keep
+        # its scale). Fresh text: ~35 -> ~25 SSD reads per token; heldout bits per byte 1.0709 -> 1.0762 (rank 8: 1.0697)
+        self.lib.nano_set_skip(int(os.environ.get("NANO_SKIPR", "7")))
+        self.lib.nano_set_skip_miss(1)
+        return r
+
+    def _head_to_host(self):
+        """The exact FP8 head (805 MB) into mapped host memory: the decode reads from it only the candidate rows of the
+        4-bit screen (a few hundred KB over PCIe), and the VRAM goes to experts. NANO_HEADMAP=0: it stays in VRAM."""
+        if os.environ.get("NANO_HEADMAP", "1") == "0" or getattr(self, "_hmap", None) is not None:
+            return
+        e = self._entry("output.weight")
+        q8 = e[1]
+        n = q8.numel()
+        h, d = mapped(n)
+        host = torch.frombuffer((ctypes.c_uint8 * n).from_address(h), dtype=torch.uint8).view(q8.shape)
+        host.copy_(q8.view(torch.uint8).cpu())
+        self._hmap = (host, d, e[2])
+        self.W["output.weight"] = ("fp8host", host, e[2])                # the VRAM copy is dropped with this entry
+        del e, q8
+        torch.cuda.empty_cache()
+
+    def _head_ptr(self):
+        return self._hmap[1] if getattr(self, "_hmap", None) is not None else self._entry("output.weight")[1].data_ptr()
+
+    def mm(self, x, name):
+        if name != "output.weight" or getattr(self, "_hmap", None) is None:
+            return super().mm(x, name)
+        host, d, s8 = self._hmap
+        R, C = host.shape
+        if x.shape[0] == 1:                    # as the decode: 4-bit screen, exact rows near the top from host memory
+            xc = x.float().reshape(-1).contiguous()
+            y = torch.empty(R, device=self.dev)
+            _ck(_G.nano_head2(xc.data_ptr(), self.h4[0].data_ptr(), self.h4[1].data_ptr(), d, s8.data_ptr(), y.data_ptr(), R, C,
+                              self.h_margin, self.h_state.data_ptr(), self.h_cand.data_ptr(), self.h_maxc,
+                              torch.cuda.current_stream().cuda_stream), "head2")
+            return y.view(1, -1)
+        out = torch.empty(x.shape[0], R, device=self.dev)      # every position (evaluation): the head in slices
+        xb = x.to(torch.bfloat16)
+        for r0 in range(0, R, 32768):
+            q = host[r0:r0 + 32768].to(self.dev, non_blocking=True).view(torch.float8_e4m3fn)
+            W = (q.to(torch.bfloat16).reshape(q.shape[0], -1, 32) * s8[r0:r0 + 32768].to(torch.bfloat16)[:, :, None]).reshape(q.shape)
+            out[:, r0:r0 + 32768] = (xb @ W.T).float()
+        return out
+
+    def mqa1(self, x, L):
+        """One decoded position of an MQA layer: the projections, then nano_mq_decode (caches written at pos_t,
+        indexer selection and attention over positions 0..pos only), then wo. NANO_MQK=0: the PyTorch path."""
+        if os.environ.get("NANO_MQK", "1") == "0":
+            return super().mqa1(x, L)
+        a = f"layers.{L}.attention."
+        b = self.fb
+        q = self.mm(x, a + "wq.weight").reshape(-1).contiguous()
+        k = self.mm(x, a + "wk.weight").reshape(-1).contiguous()
+        v = self.mm(x, a + "wv.weight").reshape(-1).contiguous()
+        ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm").reshape(-1).contiguous()
+        iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(-1).contiguous()
+        iw = ((x @ self.g(a + "indexer.weights_proj.weight").T) * (self.ixD ** -0.5 * self.ixH ** -0.5)).reshape(-1).contiguous()
+        _ck(_G.nano_mq_decode(q.data_ptr(), k.data_ptr(), v.data_ptr(), ik.data_ptr(), iq.data_ptr(), iw.data_ptr(),
+                              self.sK[L].data_ptr(), self.sV[L].data_ptr(), self.sI[L].data_ptr(), self.pos_t.data_ptr(),
+                              b["mq_score"].data_ptr(), b["mq_idx"].data_ptr(), b["mq_cnt"].data_ptr(), b["mq_part"].data_ptr(),
+                              b["mq_o"].data_ptr(), self._st()), "mq_decode")
+        return self.mm(b["mq_o"].view(1, -1), a + "wo.weight")
+
+    def _pred_gate(self, L):
+        """The name of a 4-bit copy of layer L's router gate (NANO_PREDQ=0: the float32 gate itself). It only chooses
+        which experts are read ahead from the disk, so its 0.9 MB replace 6.3 MB read per MoE layer before the post."""
+        name = f"layers.{L}.gate.weight"
+        if os.environ.get("NANO_PREDQ", "1") == "0":
+            return name
+        pn = f"layers.{L}.gate_pred.weight"
+        if pn not in self.W:
+            t = self.w.f32(name).to(self.dev)
+            q, sc = NF._q4_as_fp8(t.reshape(t.shape[0], -1, 32), None, 32)
+            self.W[pn] = NF._fp4_entry(q.reshape(t.shape), sc, pn)
+        return pn
+
     def _gemv(self, key, x, C, act=0, nw=None):
         off, n, rows = self.calls[key]
+        if key in self.e2:
+            r = _G.nano_gemv_e2(x.data_ptr(), C, self.segbuf.data_ptr() + off * 40, n, rows, act, float(self.m.clamp),
+                                0 if nw is None else nw.data_ptr(), float(self.m.eps), self._st())
+            if r == 0:
+                return
+            _ck(r != -1, f"gemv_e2 {key}")
         _ck(_G.nano_gemv_multi(x.data_ptr(), C, self.segbuf.data_ptr() + off * 40, n, rows, act, float(self.m.clamp),
                                0 if nw is None else nw.data_ptr(), float(self.m.eps), self._st()), f"gemv {key}")
 
@@ -289,14 +411,20 @@ class Fused(One):
         S = self.fb["S"]
         _ck(_G.nano_read_norm(S.data_ptr(), self.rw[prefix].data_ptr(), self.m.ns, self._f32(normw).data_ptr(), float(self.m.eps),
                               out.data_ptr(), 3072, self._st()), "read_norm")
+        Q = self.abl("read", prefix, out)
+        if Q is not None:
+            out.sub_((out @ Q.T) @ Q)
         return out
 
     def _wr(self, prefix, U):
         wr, ret = self.ww[prefix]
         S = self.fb["S"]
+        Q = self.abl("write", prefix, U)        # directional ablation (R.ABLATE_*), captured into the graph
+        if Q is not None:
+            U.sub_((U @ Q.T) @ Q)
         _ck(_G.nano_write(S.data_ptr(), U.data_ptr(), wr.data_ptr(), ret.data_ptr(), self.m.ns, 3072, self._st()), "write")
-        Q = self.abl_dir(prefix, S)
-        if Q is not None:                       # directional ablation (R.ABLATE_DIRS), captured into the graph
+        Q = self.abl("state", prefix, S)
+        if Q is not None:
             S.sub_((Q @ S) @ Q)
 
     def _gdp(self, i):
@@ -438,7 +566,7 @@ class Fused(One):
         self._rd("wide_residual_readout", "norm.weight", b["ro"])
         if self.head2:
             e = self._entry("output.weight")
-            _ck(_G.nano_head2(b["ro"].data_ptr(), self.h4[0].data_ptr(), self.h4[1].data_ptr(), e[1].data_ptr(), e[2].data_ptr(),
+            _ck(_G.nano_head2(b["ro"].data_ptr(), self.h4[0].data_ptr(), self.h4[1].data_ptr(), self._head_ptr(), e[2].data_ptr(),
                               b["logits"].data_ptr(), e[1].shape[0], 3072, self.h_margin, self.h_state.data_ptr(),
                               self.h_cand.data_ptr(), self.h_maxc, self._st()), "head2")
         else:

@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>paddock · a 95B model on a gaming laptop</title>
-<meta name="description" content="Mistral 5 Nano, 95 billion parameters, at 29–31 tokens per second on an RTX 4060 laptop, with its 37 GB of experts paged from the SSD.">
+<meta name="description" content="Mistral 5 Nano, 95 billion parameters, at 27–31 tokens per second on an RTX 4060 laptop with a 32k context, its 37 GB of experts paged from the SSD and 16 GB of RAM.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="paddock">
 <meta property="og:title" content="paddock · a 95B model on a gaming laptop">
-<meta property="og:description" content="Mistral 5 Nano, 95 billion parameters, at 29–31 tokens per second on an RTX 4060 laptop, with its 37 GB of experts paged from the SSD.">
+<meta property="og:description" content="Mistral 5 Nano, 95 billion parameters, at 27–31 tokens per second on an RTX 4060 laptop with a 32k context, its 37 GB of experts paged from the SSD and 16 GB of RAM.">
 <meta property="og:url" content="https://ssilvestri15.github.io/paddock/">
 <meta property="og:image" content="https://ssilvestri15.github.io/paddock/og-home.png">
 <meta property="og:image:width" content="1200">
@@ -32,10 +32,10 @@
     <h1>A 95-billion-parameter model,<br><em>on a gaming laptop</em></h1>
     <p class="lead">paddock runs Mistral 5 Nano on an ordinary laptop with an 8 GB graphics card and 32 GB of memory. Its experts take 37 GB, more than the laptop has, so paddock keeps them on the SSD and brings them in as they are needed, like virtual memory.</p>
     <div class="stats">
-      <div class="stat red"><b>29–31<small>tok/s</small></b><span>writing speed</span></div>
+      <div class="stat red"><b>27–31<small>tok/s</small></b><span>writing speed on new text, up to 40 when cached</span></div>
       <div class="stat"><b>95B<small>params</small></b><span>about 7B used for each word</span></div>
       <div class="stat"><b>37<small>GB</small></b><span>of experts, paged from the SSD</span></div>
-      <div class="stat"><b>17<small>GB</small></b><span>of RAM caching the most used ones</span></div>
+      <div class="stat"><b>12<small>GB</small></b><span>of RAM caching the most used ones</span></div>
     </div>
     <div class="cta">
       <a class="btn red" href="tech.html#nano">How it works</a>
@@ -71,8 +71,8 @@
     <h2>Two models, one switch</h2>
     <p class="sub">The app switches between two models with one click. Chats, the agent and the APIs work the same with both.</p>
     <div class="cards">
-      <div class="card"><h3>Mistral 5 Nano</h3><p>95 billion parameters, about 7 billion per word. 29–31 words per second, with the experts paged from the SSD. The bigger of the two, and the heart of paddock. Context: 7,680 tokens.</p></div>
-      <div class="card"><h3>Qwen4-35B-A3B</h3><p>35 billion parameters, about 3 billion per word. 48.7 words per second, ~180 per second reading a prompt, 4.7 GB of video memory and a 32k context. Also with an uncensored or a cyber overlay.</p></div>
+      <div class="card"><h3>Mistral 5 Nano</h3><p>95 billion parameters, about 7 billion per word. 27–31 words per second on new text, ~180 per second reading a prompt, with the experts paged from the SSD. The bigger of the two, and the heart of paddock. Context: 32k tokens.</p></div>
+      <div class="card"><h3>Qwen4-35B-A3B</h3><p>35 billion parameters, about 3 billion per word. 48.7 words per second, ~180 per second reading a prompt, 4.7 GB of video memory and a 32k context. Served with its uncensored overlay.</p></div>
     </div>
   </section>
 

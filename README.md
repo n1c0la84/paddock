@@ -10,9 +10,11 @@ The general purpose engines have to work for every model and every machine. So
 I wrote one that works for exactly these models and exactly this kind of
 machine. That's paddock.
 
-On my laptop Nano writes at **29-31 tokens per second**, from the official
-weights, even though its experts take **37 GB** and don't fit in the RAM: they
-are paged from the SSD like virtual memory.
+On my laptop Nano writes at **27-31 tokens per second** on new text, and up to
+40 when the experts it needs are already cached, from the official weights,
+even though its experts take **37 GB** and don't fit in the RAM: they are paged
+from the SSD like virtual memory. It keeps a **32k context**, uses about 16 GB of
+RAM and reads prompts at about 180 tokens per second.
 
 paddock also runs a smaller model, Qwen4-35B-A3B, and you switch between the
 two from the app. Qwen4 writes at about **48 tokens per second**, reads long
@@ -27,20 +29,30 @@ better, are on the
 
 Nano has 28 MoE layers with 512 experts each, of which the router picks 10,
 plus a shared expert: about 37 GB of experts, more than the RAM. So they are
-paged. A 17 GB cache in RAM holds the most used ones; when a token routes to an
-expert that isn't there, it is read from the SSD (one unbuffered read, split in
-4 parallel requests) and the least recently used one is evicted. Read-ahead
-threads fetch the experts the next layer is likely to need, and the three
-lowest-ranked experts of a layer are not waited for if they're still on the
-disk.
+paged. A 12 GB cache in RAM holds the most used ones, 32 per layer live in
+VRAM; when a token routes to an expert that is in neither, it is read from the
+SSD (one unbuffered read, split in 4 parallel requests, issued from the E cores)
+and the least recently used one is evicted. Read-ahead fetches the experts the
+next layer is likely to need. The three lowest-weighted experts of a token are
+not read at all when they are missing: the routed sum goes through a norm, so
+the others keep its scale, and on held-out text this costs 0.5% in bits per
+byte. After a prompt, the experts its last 64 tokens used enter the cache, so
+the answer doesn't start cold.
+
+Long prompts are read layer by layer: each MoE layer runs once over the whole
+prompt, its cold experts are read ahead in ~16 MB requests of neighbouring
+experts (the encrypted SSD serves those at about 4.8 GB/s, against 1.6-2.9 GB/s
+for single experts) and computed on the GPU in bf16 batches. The attention keeps
+bf16 caches for 32,768 positions, and the decode reads at most the 2,048
+positions its indexer picks.
 
 The whole token runs as one CUDA graph. The routed experts are handed to the
 CPU right after the router reads its input, so the CPU computes them while the
-GPU runs the attention or recurrent block of the same layer. The trunk is
-stored in 4 bits (e2m1 with a scale per 32 values), the experts' up projection
-as released (MXFP4) and the down projection in a 2-bit format fitted with an
-importance matrix. On held-out text that costs 0.8378 bits per byte against
-0.8366 with an FP8 trunk.
+GPU runs the attention or recurrent block of the same layer. The trunk is kept
+in FP8, the experts' up projection as released (MXFP4) and the down projection
+in a 2-bit format fitted with an importance matrix. The output head is screened
+in 4 bits on the GPU, and only its top candidate rows are read exactly, in FP8
+from mapped host memory, which leaves the VRAM to the experts.
 
 Nano's engine lives in `engine/nano`: PyTorch around C and CUDA kernels.
 `engine/py/q4nano.py` puts it behind the same interface as the Qwen4 engine,
@@ -73,8 +85,8 @@ the full notes (in Italian, with every measurement and every dead end) are in
 ## What you get
 
 - A desktop app (Windows, a native window) with chats, an agent that can use
-  tools on your computer, voice input, and a switch between Mistral 5 Nano and
-  Qwen4 (as released, or with an uncensored or a cyber overlay).
+  tools on your computer, voice input, and a switch between Mistral 5 Nano (as
+  released or uncensored) and Qwen4 with its uncensored overlay.
 - An OpenAI-compatible API on localhost (`/v1/chat/completions`, with tool
   calls), so tools like opencode can use it. There's a ready config in
   `engine/opencode.example.json`. An Anthropic-compatible one too
@@ -121,7 +133,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 Without `--nano` it serves Qwen4. `--nano-ram` sets the size of Nano's expert
-cache (17 GB by default); `python engine/py/q4server.py --help` lists the other
+cache (12 GB by default: about 16 GB for the whole process, which leaves the
+other programs room on 32 GB; with 17 Windows trimmed the cache and the system
+lagged); `--nano-gpu-experts` how many experts per layer go to VRAM (32). The
+environment variable `NANO_SKIPR` sets from which weight rank a missing expert is
+skipped (7; 64 = never); `python engine/py/q4server.py --help` lists the other
 options.
 
 #### Experiments on Nano
@@ -136,6 +152,9 @@ experiments:
   the component along one direction or a subspace per writer
   (`[writers, dim]` or `[writers, rank, dim]`, made by
   `engine/nano/probe_dirs.py`); `ABLATE_RANK=r` keeps only the first r.
+  `ABLATE_LAYERS="20-44,60"` limits it to those writers, `ABLATE_ALPHA=a`
+  removes only the fraction a, and `ABLATE_MODE` (`state`, `write`, `read`)
+  says where the component is taken out.
 
 The scripts that measure their effect (`probe_*.py`, `eval_ablate.py`) are in
 `engine/nano`, described in
@@ -145,8 +164,10 @@ The scripts that measure their effect (`probe_*.py`, `eval_ablate.py`) are in
 
 It's built for two models and tuned for one laptop. Another GPU generation
 needs a change in `build.bat`; another model needs a lot more than that. It
-runs on Windows only. With Nano the context is 7,680 tokens, and the speed
-depends on the SSD: experts missing from the RAM cache are read from it. And
+runs on Windows only. With Nano the speed depends on the SSD: experts missing
+from the RAM cache are read from it, about 25 per token on new text, so a
+BitLocker-encrypted drive (decrypted by the CPU) is what holds it below 40 tokens
+per second. And
 it's a personal project: it works well for me every day, but it hasn't seen
 many other machines yet.
 

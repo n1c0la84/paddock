@@ -37,19 +37,21 @@
     <h2>Mistral 5 Nano: experts paged from the SSD</h2>
     <p class="sub">Mistral 5 Nano (NemoChonk-Nano-95B-A7B) has 28 MoE layers with 512 experts each, of which the router picks 10, plus a shared expert. Its experts take 37 GB: they don't fit in VRAM, and not in RAM either. So they are paged, like virtual memory.</p>
     <div class="flow">
-      <div class="node gpu"><b>GPU</b><span>trunk in 4 bits, attention,<br>recurrent blocks, routers</span></div>
+      <div class="node gpu"><b>GPU</b><span>FP8 trunk, attention, routers,<br>32 experts per layer</span></div>
       <span class="arrow">⇄</span>
-      <div class="node cpu"><b>CPU · 17 GB of RAM</b><span>the most used experts,<br>least recently used evicted</span></div>
+      <div class="node cpu"><b>CPU · 12 GB of RAM</b><span>the most used experts,<br>least recently used evicted</span></div>
       <span class="arrow">⇄</span>
       <div class="node ssd"><b>SSD · 37 GB</b><span>every expert, read<br>when a token needs it</span></div>
     </div>
     <div class="cards">
       <div class="card"><div class="ico">P</div><h3>Experts paged from the SSD</h3>
-        <p>An expert missing from the RAM cache is read from the SSD as one unbuffered read, split into 4 parallel requests. Read-ahead threads fetch the experts the next layer will probably need, and the three lowest-ranked experts of a layer are not waited for if they are still on the disk.</p></div>
+        <p>An expert missing from the RAM cache is read from the SSD as one unbuffered read, split into 4 parallel requests and issued from the E cores. Read-ahead fetches the experts the next layer will probably need. A token's three lowest-weighted experts are not read at all when they are missing: the routed sum goes through a norm, so the rest keep its scale (0.5% in bits per byte). After a prompt, the experts its last tokens used enter the cache.</p></div>
       <div class="card"><div class="ico">G</div><h3>One CUDA graph per token</h3>
-        <p>The whole token is one graph with fused kernels. The routed experts are handed to the CPU right after the router reads its input, so the CPU computes them while the GPU runs the attention or recurrent block of the same layer: 29–31 tok/s.</p></div>
+        <p>The whole token is one graph with fused kernels. The routed experts are handed to the CPU right after the router reads its input, so the CPU computes them while the GPU runs the attention or recurrent block of the same layer: 27–31 tok/s on new text, up to 40 when the experts are cached.</p></div>
       <div class="card"><div class="ico">4</div><h3>Small formats, measured</h3>
-        <p>The trunk is stored in e2m1 with a bf16 scale per 32 values; the experts' up projection as released (MXFP4), the down projection in a 2-bit format fitted with an importance matrix. Held-out text: 0.8378 bits per byte against 0.8366 with an FP8 trunk.</p></div>
+        <p>The trunk stays in FP8; the experts' up projection as released (MXFP4), the down projection in a 2-bit format fitted with an importance matrix. The output head is screened in 4 bits on the GPU and only its top rows are read exactly, in FP8 from mapped host memory, so the VRAM goes to experts.</p></div>
+      <div class="card"><div class="ico">L</div><h3>Prompts read layer by layer</h3>
+        <p>A long prompt goes through each MoE layer once, all its tokens together. The cold experts are read ahead in ~16 MB requests of neighbours (the encrypted SSD serves those at ~4.8 GB/s, against 1.6–2.9 GB/s for single experts) and computed on the GPU in bf16 batches: ~180 tok/s, against 49 before. The attention keeps 32,768 positions; the decode reads only the 2,048 its indexer picks.</p></div>
       <div class="card"><div class="ico">⇆</div><h3>Same app, another chat format</h3>
         <p>An adapter turns each conversation into Nano's own format and Nano's answers, reasoning and tool calls back, so the server, the agent and the APIs need no change. Snapshots of the recurrent state let a chat resume without being read again.</p></div>
     </div>
@@ -123,7 +125,7 @@
   <section>
     <h2>Around the engine</h2>
     <div class="cards">
-      <div class="card"><h3>Desktop app</h3><p>A native Windows window (WebView2) with chats, an agent that can use tools, voice input and a switch between Mistral 5 Nano and Qwen4, as released or with an uncensored or a cyber overlay (a small tensor overlay).</p></div>
+      <div class="card"><h3>Desktop app</h3><p>A native Windows window (WebView2) with chats, an agent that can use tools, voice input and a switch between Mistral 5 Nano (as released or uncensored) and Qwen4 with its uncensored overlay (a small tensor overlay).</p></div>
       <div class="card"><h3>OpenAI-compatible API</h3><p><code>/v1/chat/completions</code> on localhost, so tools like opencode can use it as a backend.</p></div>
       <div class="card"><h3>Request queue and state cache</h3><p>Several chats share one engine: their states are saved and restored instead of re-read.</p></div>
     </div>

@@ -120,6 +120,9 @@ static void run_job(q4e_pool *p, int tid) {
 }
 
 #ifdef _WIN32
+#ifdef Q4E_UMWAIT
+int q4e_umwait = 1;
+#endif
 static DWORD WINAPI worker_main(LPVOID arg) {
 #else
 static void *worker_main(void *arg) {
@@ -133,11 +136,14 @@ static void *worker_main(void *arg) {
         unsigned spins = 0;
         while ((g = at_load(&p->gen.v)) == seen) {
 #ifdef Q4E_UMWAIT
-            /* WAITPKG: sleep in C0.1 on the line of gen until the main thread writes it (or ~50 us pass) */
+            /* WAITPKG: sleep in C0.1 on the line of gen until the main thread writes it (or ~50 us pass);
+             * q4e_umwait = 0 at run time: the pause loop */
+            if (!q4e_umwait) goto spin;
             _umonitor((void *)&p->gen.v);
             if (at_load(&p->gen.v) != seen) continue;
             _umwait(1, __rdtsc() + 150000);
             continue;
+        spin:
 #endif
             _mm_pause();
             /* Back off after ~1 ms of idling so a parked pool does not burn a core. */

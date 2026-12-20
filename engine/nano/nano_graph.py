@@ -126,6 +126,7 @@ class Graphed(NF.Fast):
             self.exp_bytes, self.exp_fmt = 3342336, 0
             fns = [os.path.join(self.dir, f) for f in sorted({v[0] for v in self.w.map.values()})]
         L_.nano_io_layout(self.exp_bytes, self.exp_fmt)
+        self.io_fns = fns
         arr = (ctypes.c_wchar_p * len(fns))(*fns)
         self.io_ent = {}
         n = int(ram_gb * 2**30 / (self.exp_bytes + 8192))
@@ -157,19 +158,28 @@ class Graphed(NF.Fast):
         return x                                       # reads issued, ready hits, hits on reads in flight
 
     # ------------------------------------------------------------ static state <-> eager state
+    def _kv_alloc(self):
+        """The attention caches, once: in bf16 (the release runs them in FP8), written by the prefill and the decode
+        alike, kept across graph captures."""
+        if getattr(self, "sK", None) and next(iter(self.sK.values())).shape[0] == self.max_pos:
+            return
+        self.sK, self.sV, self.sI = {}, {}, {}
+        hd = self.p["head_dim"]
+        for i, kind, jj, fk in self.m.blocks:
+            if kind != "M":
+                self.sK[i] = torch.zeros(self.max_pos, hd, dtype=torch.bfloat16, device=self.dev)
+                self.sV[i] = torch.zeros(self.max_pos, hd, dtype=torch.bfloat16, device=self.dev)
+                self.sI[i] = torch.zeros(self.max_pos, self.ixD, dtype=torch.bfloat16, device=self.dev)
+
     def _alloc(self):
         m, dev = self.m, self.dev
-        self.sS, self.sT, self.sK, self.sV, self.sI = {}, {}, {}, {}, {}
+        self.sS, self.sT = {}, {}
+        self._kv_alloc()
         for i, kind, jj, fk in m.blocks:
             a = f"layers.{i}.attention."
             if kind == "M":
                 self.sS[i] = torch.zeros(m.gH, m.gV, m.gK, device=dev)
                 self.sT[i] = {n: torch.zeros(m.gC - 1, self.g(a + f"{n}_conv1d.weight").shape[0], device=dev) for n in ("q", "k", "v")}
-            else:
-                hd = self.p["head_dim"]
-                self.sK[i] = torch.zeros(self.max_pos, hd, device=dev)
-                self.sV[i] = torch.zeros(self.max_pos, hd, device=dev)
-                self.sI[i] = torch.zeros(self.max_pos, self.ixD, device=dev)
         self.x_in = torch.zeros(1, self._emb[2] // 2, device=dev)
         self.pos_t = torch.zeros((), dtype=torch.long, device=dev)
         self.acc_in = torch.zeros(1, 768, device=dev)
@@ -187,18 +197,11 @@ class Graphed(NF.Fast):
                         t.copy_(st[1][n])
                     else:
                         t.zero_()
-        for i in self.sK:
-            K, V, I = self.kv.get(i, (None, None, None))
-            P = 0 if K is None else K.shape[0]
-            if P:
-                self.sK[i][:P].copy_(K); self.sV[i][:P].copy_(V); self.sI[i][:P].copy_(I)
         self.static_live = True
 
     def _from_static(self):
         for i in self.sS:
             self.gdp_state[i] = (self.sS[i].clone(), {n: t.clone() for n, t in self.sT[i].items()})
-        for i in self.sK:
-            self.kv[i] = (self.sK[i][:self.pos].clone(), self.sV[i][:self.pos].clone(), self.sI[i][:self.pos].clone())
         self.static_live = False
 
     def reset(self):
@@ -212,6 +215,7 @@ class Graphed(NF.Fast):
         self.head_fp8 = True
         self.feed([1, 1784])
         self.reset()
+        torch.cuda.empty_cache()           # the trunk's conversion leaves GBs reserved and unused: back to the driver
         per = self.load_gpu_experts(gpu_experts)
         self.gx_per = per
         t1 = time.time()
@@ -223,18 +227,61 @@ class Graphed(NF.Fast):
                 f"({got * 3.35e6 / 2**30:.1f} GB, letti in {t2 - t1:.0f} s), VRAM libera {torch.cuda.mem_get_info()[0] / 2**30:.1f} GB")
 
     def snapshot(self):
-        """A copy of the sequence state (GDP states, attention caches, position), to come back to with restore()."""
+        """A copy of the sequence state (GDP states, attention caches up to the position, position), to come back to
+        with restore(). The attention caches go to the CPU's RAM: at 32k positions they are ~0.34 GB."""
         if self.static_live:
             self._from_static()
-        return (self.pos, {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()},
-                {i: tuple(x.clone() for x in v) for i, v in self.kv.items()})
+        P = self.pos
+        self._kv_alloc()
+        return (P, {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()},
+                {i: (self.sK[i][:P].cpu(), self.sV[i][:P].cpu(), self.sI[i][:P].cpu()) for i in self.sK})
 
     def restore(self, snap):
         pos, gs, kv = snap
         self.pos = pos
         self.gdp_state = {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in gs.items()}
-        self.kv = {i: tuple(x.clone() for x in v) for i, v in kv.items()}
+        self._kv_alloc()
+        for i, (K, V, I) in kv.items():
+            self.sK[i][:pos].copy_(K, non_blocking=True); self.sV[i][:pos].copy_(V, non_blocking=True)
+            self.sI[i][:pos].copy_(I, non_blocking=True)
         self.static_live = False
+
+    def mqa(self, x, L):
+        """Prefill of an MQA layer on the static caches: the T new positions written at self.pos, then attention in
+        blocks of QB queries (the scores never exist as [heads, T, P]), the DSA selection above topk_kv positions."""
+        a = f"layers.{L}.attention."
+        T = x.shape[0]
+        P0, P = self.pos, self.pos + T
+        if P > self.max_pos:
+            raise RuntimeError(f"context over {self.max_pos} positions")
+        self._kv_alloc()
+        nh, hd = self.p["n_heads"], self.p["head_dim"]
+        q = self.mm(x, a + "wq.weight").reshape(T, nh, hd)
+        k = self.mm(x, a + "wk.weight")
+        v = self.mm(x, a + "wv.weight")
+        ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm")
+        self.sK[L][P0:P].copy_(k); self.sV[L][P0:P].copy_(v); self.sI[L][P0:P].copy_(ik)
+        K, V = self.sK[L][:P].float(), self.sV[L][:P].float()
+        sel = P > self.topk_kv
+        if sel:
+            iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(T, self.ixH, self.ixD)
+            iw = (x @ self.g(a + "indexer.weights_proj.weight").T) * (self.ixD ** -0.5 * self.ixH ** -0.5)
+            I = self.sI[L][:P].float()
+        out = torch.empty(T, nh * hd, device=self.dev)
+        QB = int(os.environ.get("NANO_QB", "128"))
+        ar = torch.arange(P, device=self.dev)
+        for s0 in range(0, T, QB):
+            s1 = min(T, s0 + QB)
+            allowed = ar[None, :] <= (P0 + torch.arange(s0, s1, device=self.dev))[:, None]          # [qb, P] causal
+            if sel:
+                score = torch.einsum("th,ths->ts", iw[s0:s1], torch.relu(torch.einsum("thd,sd->ths", iq[s0:s1], I)))
+                score = score.masked_fill(~allowed, float("-inf"))
+                top = torch.topk(score, self.topk_kv, dim=-1).indices
+                allowed = allowed & torch.zeros_like(allowed).scatter_(1, top, True)
+            o = F.scaled_dot_product_attention(q[s0:s1].transpose(0, 1)[None], K[None, None], V[None, None],
+                                               attn_mask=allowed[None, None], scale=hd ** -0.5, enable_gqa=True)
+            out[s0:s1] = o[0].transpose(0, 1).reshape(s1 - s0, nh * hd)
+        return self.mm(out, a + "wo.weight")
 
     # ------------------------------------------------------------ single-token blocks on static buffers
     def gdp1(self, x, L):
@@ -274,9 +321,10 @@ class Graphed(NF.Fast):
         k = self.mm(x, a + "wk.weight")
         v = self.mm(x, a + "wv.weight")
         ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm")
-        Kc, Vc, Ic = self.sK[L], self.sV[L], self.sI[L]
         idx = self.pos_t.view(1)
-        Kc.index_copy_(0, idx, k); Vc.index_copy_(0, idx, v); Ic.index_copy_(0, idx, ik)
+        self.sK[L].index_copy_(0, idx, k.to(torch.bfloat16)); self.sV[L].index_copy_(0, idx, v.to(torch.bfloat16))
+        self.sI[L].index_copy_(0, idx, ik.to(torch.bfloat16))
+        Kc, Vc, Ic = self.sK[L].float(), self.sV[L].float(), self.sI[L].float()
         allowed = torch.arange(self.max_pos, device=self.dev)[None, :] <= self.pos_t                 # [1, P]
         if self.max_pos > self.topk_kv:
             iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(1, self.ixH, self.ixD)
@@ -302,12 +350,12 @@ class Graphed(NF.Fast):
         for i, kind, jj, fk in self.m.blocks:
             j = i if fk == "E" else jj
             if fk == "E":
-                shortcut = self.norm(self.read(S, f"layers.{j}.shortcut_moe_reader"), f"layers.{j}.shortcut_moe_pre_norm.weight")
-            h = self.norm(self.read(S, f"layers.{i}.attention_connection.reader"), f"layers.{i}.attention_norm.weight")
+                shortcut = self.rn(S, f"layers.{j}.shortcut_moe_reader", f"layers.{j}.shortcut_moe_pre_norm.weight")
+            h = self.rn(S, f"layers.{i}.attention_connection.reader", f"layers.{i}.attention_norm.weight")
             y = self.gdp1(h, i) if kind == "M" else self.mqa1(h, i)
             S = self.write(S, y, f"layers.{i}.attention_connection.writer")
             if j is not None:
-                f = self.norm(self.read(S, f"layers.{j}.ffn_connection.reader"), f"layers.{j}.ffn_norm.weight")
+                f = self.rn(S, f"layers.{j}.ffn_connection.reader", f"layers.{j}.ffn_norm.weight")
                 if fk == "E":
                     a = f"layers.{j}."
                     scores = torch.sigmoid(shortcut @ self.g(a + "gate.weight").T)

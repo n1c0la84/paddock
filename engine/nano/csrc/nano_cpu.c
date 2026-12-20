@@ -210,6 +210,10 @@ typedef struct {
 } job_t;
 
 static volatile int64_t ph[6];
+/* software prefetch, rows ahead in phases A and B: the hardware streamer stops at every 4 KB page, and the rows of a
+ * unit run through ~25 of them (NANO_PFA / NANO_PFB, 0 = off) */
+static int g_pfa = -1, g_pfb = -1;
+static inline void pf_lines(const uint8_t *p, int n) { for (int i = 0; i < n; i += 64) _mm_prefetch((const char *)p + i, _MM_HINT_T0); }
 EXPORT void nano_cpu_phases(double *o) { for (int i = 0; i < 6; i++) { o[i] = (double)ph[i]; ph[i] = 0; } }
 #define PH(k) do { if (tid == 0) { int64_t t_ = __rdtsc(); ph[k] += t_ - tp_; tp_ = t_; } } while (0)
 static void worker(void *arg, int tid, int nth) {
@@ -235,8 +239,10 @@ static void worker(void *arg, int tid, int nth) {
                     hbuf[(size_t)i * F + r] = dot_q2k(row, xq2 + (size_t)j->tok[i] * (E / 256), E / 256);
             }
         } else {
+            const int pfa = g_pfa;
             for (int r = r0; r < r0 + CHUNK_A; r++) {
                 const uint8_t *row = j->w1q[e] + (size_t)r * (E / 2), *sc = j->w1s[e] + (size_t)r * BE;
+                if (pfa) { pf_lines(row + (size_t)pfa * (E / 2), E / 2); if (!(r & 1)) _mm_prefetch((const char *)sc + pfa * BE, _MM_HINT_T0); }
                 for (int i = j->off[e]; i < j->off[e + 1]; i++)
                     hbuf[(size_t)i * F + r] = dot_row(row, sc, xq + (size_t)j->tok[i] * BE, xd + (size_t)j->tok[i] * 2 * BE, BE);
             }
@@ -258,8 +264,10 @@ static void worker(void *arg, int tid, int nth) {
         if (u >= (int64_t)j->ne * j->nb) break;
         const int e = (int)(u / j->nb), r0 = (int)(u % j->nb) * CHUNK_B;
         if (j->fmt[e] & 2) {
+            const int pfb = g_pfb;
             for (int r = r0; r < r0 + CHUNK_B; r++) {
                 const uint8_t *row = j->w2q[e] + (size_t)r * (F / 256 * 84);
+                if (pfb) pf_lines(row + (size_t)pfb * (F / 256 * 84), F / 256 * 84);
                 for (int i = j->off[e]; i < j->off[e + 1]; i++)
                     ybuf[(size_t)i * E + r] = dot_q2k(row, hq2 + (size_t)i * (F / 256), F / 256);
             }
@@ -288,7 +296,71 @@ static void worker(void *arg, int tid, int nth) {
     PH(5);
 }
 
+/* Decode (at most DEC_T tokens): no global barrier. Each thread quantizes the activations itself (a few hundred
+ * values); a B unit of expert e starts as soon as the 16 A units of e are done (a counter per expert, A units are
+ * handed out expert by expert, so the first B units almost never wait); the weighted sum over the items is done by
+ * the calling thread after the pool returns. */
+#define DEC_T 4
+static volatile int64_t a_done[MAX_ITEMS];
+static void worker_dec(void *arg, int tid, int nth) {
+    job_t *j = arg;
+    blk lxq[DEC_T * BE]; float lxd[DEC_T * 2 * BE]; blk256 lxq2[DEC_T * (E / 256)];
+    for (int t = 0; t < j->nt; t++) {
+        quant_blocks(j->lat + (size_t)t * E, BE, lxq + t * BE, lxd + t * 2 * BE);
+        quant256(j->lat + (size_t)t * E, E / 256, lxq2 + t * (E / 256));
+    }
+    for (;;) {
+        const int64_t u = q4e_pool_next(pool, 0, 1);
+        if (u >= (int64_t)j->ne * j->na) break;
+        const int e = (int)(u / j->na), r0 = (int)(u % j->na) * CHUNK_A;
+        if (j->fmt[e] & 1) {
+            for (int r = r0; r < r0 + CHUNK_A; r++) {
+                const uint8_t *row = j->w1q[e] + (size_t)r * (E / 256 * 84);
+                for (int i = j->off[e]; i < j->off[e + 1]; i++)
+                    hbuf[(size_t)i * F + r] = dot_q2k(row, lxq2 + j->tok[i] * (E / 256), E / 256);
+            }
+        } else {
+            const int pfa = g_pfa;
+            for (int r = r0; r < r0 + CHUNK_A; r++) {
+                const uint8_t *row = j->w1q[e] + (size_t)r * (E / 2), *sc = j->w1s[e] + (size_t)r * BE;
+                if (pfa) { pf_lines(row + (size_t)pfa * (E / 2), E / 2); if (!(r & 1)) _mm_prefetch((const char *)sc + pfa * BE, _MM_HINT_T0); }
+                for (int i = j->off[e]; i < j->off[e + 1]; i++)
+                    hbuf[(size_t)i * F + r] = dot_row(row, sc, lxq + j->tok[i] * BE, lxd + j->tok[i] * 2 * BE, BE);
+            }
+        }
+        for (int i = j->off[e]; i < j->off[e + 1]; i++) {
+            float *h = hbuf + (size_t)i * F + r0;
+            act_relu2(h, CHUNK_A, j->clamp);
+            if (j->fmt[e] & 2) quant256(h, CHUNK_A / 256, hq2 + (size_t)i * (F / 256) + r0 / 256);
+            else quant_blocks_at(h, CHUNK_A / 32, hq + (size_t)i * BF + r0 / 32, hd + (size_t)i * 2 * BF, r0 / 32, BF);
+        }
+        q4e_atomic_add(&a_done[e], 1);
+    }
+    for (;;) {
+        const int64_t u = q4e_pool_next(pool, 1, 1);
+        if (u >= (int64_t)j->ne * j->nb) break;
+        const int e = (int)(u / j->nb), r0 = (int)(u % j->nb) * CHUNK_B;
+        while (q4e_atomic_load(&a_done[e]) < j->na) _mm_pause();
+        if (j->fmt[e] & 2) {
+            const int pfb = g_pfb;
+            for (int r = r0; r < r0 + CHUNK_B; r++) {
+                const uint8_t *row = j->w2q[e] + (size_t)r * (F / 256 * 84);
+                if (pfb) pf_lines(row + (size_t)pfb * (F / 256 * 84), F / 256 * 84);
+                for (int i = j->off[e]; i < j->off[e + 1]; i++)
+                    ybuf[(size_t)i * E + r] = dot_q2k(row, hq2 + (size_t)i * (F / 256), F / 256);
+            }
+        } else {
+            for (int r = r0; r < r0 + CHUNK_B; r++) {
+                const uint8_t *row = j->w2q[e] + (size_t)r * (F / 2), *sc = j->w2s[e] + (size_t)r * BF;
+                for (int i = j->off[e]; i < j->off[e + 1]; i++)
+                    ybuf[(size_t)i * E + r] = dot_row(row, sc, hq + (size_t)i * BF, hd + (size_t)i * 2 * BF, BF);
+            }
+        }
+    }
+}
+
 EXPORT int nano_cpu_init(int threads, int max_tokens) {
+    if (g_pfa < 0) { const char *a = getenv("NANO_PFA"), *b = getenv("NANO_PFB"); g_pfa = a ? atoi(a) : 16; g_pfb = b ? atoi(b) : 3; }
     if (!pool) { const char *m = getenv("NANO_CORES"); pool = q4e_pool_create(m ? (unsigned)atoi(m) : (Q4E_CORES_P | Q4E_CORES_E | Q4E_CORES_P_SMT), threads); }
     if (max_tokens > max_tok) {
         _mm_free(xq); _mm_free(xd);
@@ -315,6 +387,50 @@ EXPORT int nano_moe(int ne, const uint8_t *fmt, const uint8_t *const *w1q, const
     if (nt > max_tok || off[ne] > MAX_ITEMS) return -1;
     job_t j = {ne, nt, fmt, w1q, w1s, w2q, w2s, off, tok, wt, lat, out, clamp, F / CHUNK_A, E / CHUNK_B};
     q4e_pool_reset_counters(pool);
+    static int dec = -1;
+    if (dec < 0) dec = getenv("NANO_DEC0") == NULL;
+    if (dec && nt <= DEC_T) {
+        for (int e = 0; e < ne; e++) a_done[e] = 0;
+        q4e_pool_run(pool, worker_dec, &j);
+        memset(out, 0, (size_t)nt * E * sizeof(float));
+        for (int i = 0; i < off[ne]; i++) {
+            float *o = out + (size_t)tok[i] * E;
+            const float *y = ybuf + (size_t)i * E, w = wt[i];
+            for (int c = 0; c < E; c++) o[c] += w * y[c];
+        }
+        return 0;
+    }
     q4e_pool_run(pool, worker, &j);
     return 0;
 }
+
+/* Pulls the given byte ranges into the caches (prefetcht0, 64 B lines) on the pool, while the GPU has not posted yet:
+ * each thread takes an equal share, and stops as soon as *flag reaches want. */
+typedef struct { int n; const uint8_t *const *p; const size_t *len; volatile unsigned *flag; unsigned want; size_t total; } warm_job;
+static void worker_warm(void *ctx, int tid, int nth) {
+    const warm_job *j = (const warm_job *)ctx;
+    const size_t per = (j->total / nth + 4095) & ~(size_t)4095, a = per * tid, b = a + per < j->total ? a + per : j->total;
+    size_t base = 0;
+    for (int i = 0; i < j->n && base < b; base += j->len[i], i++) {
+        const size_t lo = a > base ? a - base : 0, hi = b - base < j->len[i] ? b - base : j->len[i];
+        for (size_t o = lo; o < hi; o += 4096) {
+            if ((int)(j->flag[0] - j->want) >= 0) return;
+            const uint8_t *q = j->p[i] + o;
+            const size_t e = hi - o < 4096 ? hi - o : 4096;
+            for (size_t k = 0; k < e; k += 64) _mm_prefetch((const char *)q + k, _MM_HINT_T0);
+        }
+    }
+}
+__declspec(dllexport) void nano_cache_warm(int n, const uint8_t *const *p, const size_t *len, volatile unsigned *flag, unsigned want) {
+    if (!pool || n <= 0) return;
+    warm_job j = {n, p, len, flag, want, 0};
+    for (int i = 0; i < n; i++) j.total += len[i];
+    q4e_pool_run(pool, worker_warm, &j);
+}
+
+#ifdef Q4E_UMWAIT
+extern int q4e_umwait;
+__declspec(dllexport) void nano_set_umwait(int on) { q4e_umwait = on; }
+#else
+__declspec(dllexport) void nano_set_umwait(int on) { (void)on; }
+#endif

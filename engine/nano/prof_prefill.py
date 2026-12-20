@@ -1,15 +1,15 @@
-import time, torch, nano_ref as R, nano_fast as NF
+"""Prefill time split for a long prompt (calib.txt, CHARS chars): total, CPU experts, SSD waits, rest; then decode."""
+import os, sys, time, torch, nano_ref as R, nano_gen as G, nano_fast as NF, nano_one as NO
 tok = R.Tekken(NF.D + r"\tekken.json")
-g = NF.Fast(max_tokens=1024)
-txt = open("calib.txt", encoding="utf-8").read().split("\n=====\n")
-g.feed(tok.encode(txt[0][:300]), 1024)            # loads the trunk
-T = {}
-def wrap(name, f):
-    def w(*a, **k):
-        torch.cuda.synchronize(); t = time.perf_counter(); r = f(*a, **k); torch.cuda.synchronize(); T[name] = T.get(name, 0) + time.perf_counter() - t; return r
-    return w
-for n in ("gdp", "mqa", "moe", "_moe_gpu", "_ssd_load", "_deq"):
-    setattr(g, n, wrap(n, getattr(g, n)))
-ids = tok.encode(txt[1][:1100]); g.reset(); g.n_ssd = 0
-t0 = time.perf_counter(); g.feed(ids, 1024); dt = time.perf_counter() - t0
-print(f"{len(ids)} token in {dt:.1f} s ({len(ids) / dt:.1f} tok/s), dal disco {g.n_ssd}; " + ", ".join(f"{k} {v:.1f}s" for k, v in sorted(T.items(), key=lambda x: -x[1])))
+g = NO.Fused(threads=12, mexp=os.environ.get("MEXP"), max_pos=int(os.environ.get("MAXPOS", "8192")))
+print(g.prepare(gpu_experts=int(os.environ.get("GPUX", "0")), ram_gb=float(sys.argv[1])), flush=True)
+txt = open("calib.txt", encoding="utf-8").read()
+n = int(os.environ.get("CHARS", "7000"))
+while len(txt) < n: txt += "\n\n" + txt
+ids = G.chat_ids(tok, "Riassumi in tre frasi questo testo:\n\n" + txt[:n])
+g.t_cpu = g.t_ssd = g.t_wait = g.t_stage = 0.0; g.n_ssd = 0
+torch.cuda.synchronize(); t0 = time.time(); lg = g.feed(ids); torch.cuda.synchronize(); dt = time.time() - t0
+print(f"prefill {len(ids)} token: {dt:.1f} s = {len(ids)/dt:.0f} tok/s; CPU esperti {g.t_cpu:.1f} s, attese SSD {g.t_ssd:.1f} s, letture SSD {g.n_ssd} (attesa letture {g.t_wait:.1f} s, attesa staging {g.t_stage:.1f} s); VRAM max {torch.cuda.max_memory_allocated()/2**30:.2f} GB", flush=True)
+t0 = time.time()
+for _ in range(64): lg = g.step([int(lg.argmax())])
+print(f"decode dopo: {64/(time.time()-t0):.1f} tok/s", flush=True)
