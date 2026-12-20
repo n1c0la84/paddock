@@ -323,8 +323,59 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
 #offline img { width: 34px; height: 34px; }
 #offline h2 { font: 600 20px var(--disp); margin: 16px 0 4px; }
 #offline p { color: var(--text3); margin: 0; }
+/* ---------- right panel: context, tokens, skills, background commands, swarm ---------- */
+#app.rp { grid-template-columns: 264px minmax(0, 1fr) 312px; }
+#app.collapsed.rp { grid-template-columns: 0 minmax(0, 1fr) 312px; }
+#rpanel { display: none; background: var(--side); border-left: 1px solid var(--line); min-height: 0; overflow-y: auto; padding: 6px 0 24px; }
+#app.rp #rpanel { display: block; }
+#paneltoggle.on { color: var(--text); background: var(--active); }
+.rp-sec { padding: 12px 18px 14px; border-bottom: 1px solid var(--line); }
+.rp-sec:last-child { border-bottom: 0; }
+.rp-h { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+.rp-h .n { margin-left: auto; font-weight: 400; color: var(--text3); font-size: 12px; }
+.rp-big { display: flex; align-items: baseline; justify-content: space-between; font-size: 13.5px; margin-bottom: 7px; }
+.rp-big small { color: var(--text3); font-size: 12px; }
+.rp-bar { display: flex; height: 6px; border-radius: 6px; background: var(--line2); overflow: hidden; margin-bottom: 12px; }
+.rp-bar i { display: block; height: 100%; }
+.rp-row { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--text2); padding: 3px 0; min-width: 0; }
+.rp-row .sw { width: 9px; height: 9px; border-radius: 3px; flex: none; }
+.rp-row .k { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-row .v { color: var(--text3); font-variant-numeric: tabular-nums; }
+.rp-row .v b { color: var(--text2); font-weight: 500; }
+.rp-empty { font-size: 12.5px; color: var(--text3); }
+.rp-more { font-size: 12px; color: var(--text3); margin-top: 6px; }
+.rp-more summary { cursor: pointer; list-style: none; }
+.rp-more summary:hover { color: var(--text2); }
+.rp-more .names { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+.rp-more .names span { padding: 1px 7px; border-radius: 99px; background: var(--field); color: var(--text2); font-size: 11.5px; }
+.rp-job { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 5px 0; }
+.rp-job code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px var(--mono); color: var(--text2); }
+.rp-job .d { color: var(--text3); font-size: 11.5px; white-space: nowrap; }
+.rp-job .ib { width: 22px; height: 22px; }
+.rp-sum { display: flex; gap: 14px; font-size: 12px; color: var(--text3); margin-bottom: 10px; }
+.rp-sum b { color: var(--text2); font-weight: 500; }
+.rp-agent { border-radius: 10px; padding: 8px 10px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); margin-bottom: 6px; cursor: pointer; }
+.rp-agent.child { margin-left: 14px; }
+.rp-agent .top { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.rp-agent .av { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #111; flex: none; }
+.rp-agent .role { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-agent .st { font-size: 11.5px; color: var(--text3); }
+.rp-agent .st.running { color: #6aa6ff; } .rp-agent .st.done { color: var(--ok); } .rp-agent .st.error, .rp-agent .st.stopped { color: var(--warn); }
+.rp-agent .task { font-size: 12px; color: var(--text2); margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.rp-agent .meta { font-size: 11.5px; color: var(--text3); margin-top: 3px; }
+.rp-agent .rep { display: none; font-size: 12px; color: var(--text2); margin-top: 6px; white-space: pre-wrap; max-height: 14em; overflow: auto; border-top: 1px solid var(--line); padding-top: 6px; }
+.rp-agent.open .task { -webkit-line-clamp: unset; }
+.rp-agent.open .rep { display: block; }
+.rp-note { font-size: 12px; padding: 5px 0; border-top: 1px solid var(--line); color: var(--text2); white-space: pre-wrap; word-break: break-word; }
+.rp-note b { color: var(--text); font-weight: 600; }
+.rp-sub { font-size: 12px; color: var(--text3); margin: 12px 0 4px; font-weight: 500; }
+@media (max-width: 1100px) {
+  #app.rp #rpanel { position: fixed; right: 0; top: 0; bottom: 0; width: 312px; z-index: 25; box-shadow: var(--pop); }
+  #app.rp, #app.collapsed.rp { grid-template-columns: 264px minmax(0, 1fr); }
+  #app.collapsed.rp { grid-template-columns: 0 minmax(0, 1fr); }
+}
 @media (max-width: 800px) {
-  #app { grid-template-columns: 0 minmax(0, 1fr); }
+  #app, #app.rp, #app.collapsed.rp { grid-template-columns: 0 minmax(0, 1fr); }
   #side { position: fixed; z-index: 30; width: 264px; height: 100vh; transform: translateX(-100%); transition: transform .18s; visibility: visible !important; }
   #app.mobile #side { transform: none; box-shadow: var(--pop); }
   #expand { display: inline-grid !important; }
@@ -372,6 +423,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/></symbol>
   <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"/></symbol>
   <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 6.8-1.2"/></symbol>
+  <symbol id="i-rpanel" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
 </svg>
 <div id="app">
@@ -396,6 +448,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
       <div class="title" id="title"></div>
       <button class="chip" id="goalchip" hidden><svg class="i sm"><use href="#i-flag"/></svg><span></span></button>
       <button id="ctx" hidden><span id="ctxtxt"></span><div class="bar"><i></i></div></button>
+      <button class="ib" id="paneltoggle" title="Pannello: contesto, token, skill, comandi e swarm (Ctrl Maiusc P)"><svg class="i"><use href="#i-rpanel"/></svg></button>
     </div>
     <div id="scroll">
       <div id="goal"><div class="card">
@@ -428,6 +481,13 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
       <div id="foot"></div>
     </div>
   </main>
+  <aside id="rpanel">
+    <div class="rp-sec" id="rp-ctx"></div>
+    <div class="rp-sec" id="rp-tok"></div>
+    <div class="rp-sec" id="rp-skills"></div>
+    <div class="rp-sec" id="rp-jobs"></div>
+    <div class="rp-sec" id="rp-swarm"></div>
+  </aside>
 </div>
 <div id="toast"></div>
 <script>
@@ -781,6 +841,7 @@ function onEvent(d, replay) {
     case "notice": add(v, el("div", "notice", esc(d.text))); break;
     case "error": setLive(v, null); add(v, el("div", "error", esc(d.text))); break;
   }
+  if (!replay && ["stats", "tool_call", "tool_result", "agent_start", "agent_end", "board", "job", "compact", "goal"].includes(d.type)) refreshPanel();
   scrollDown(false);
 }
 function setCtx(used, total) {
@@ -1150,7 +1211,7 @@ async function shutdown() {
 function setRunning(on) { st.running = on; applyHeader(); renderQueue(); if (st.goal) showGoal(st.goal); }
 function closeStream() { if (st.es) { st.es.close(); st.es = null; } }
 function clearView() { closeStream(); $("msgs").innerHTML = ""; resetViews(); st.goal = null; showGoal(null); st.queued = []; st.steering = []; renderQueue(); }
-function newChat() { clearView(); st.session = null; setRunning(false); setCtx(0, 0); loadSessions(); $("input").focus(); $("app").classList.remove("mobile"); }
+function newChat() { clearView(); st.session = null; setRunning(false); setCtx(0, 0); loadSessions(); $("input").focus(); $("app").classList.remove("mobile"); refreshPanel(true); }
 let opening = 0;
 async function openSession(id) {
   const my = ++opening;
@@ -1167,7 +1228,7 @@ async function openSession(id) {
   setCtx(s.n_tokens, st.info ? st.info.ctx : 0);
   setRunning(s.state && s.state !== "idle");
   if (st.running) follow(s.id);
-  loadSessions(); scrollDown(true);
+  loadSessions(); scrollDown(true); refreshPanel(true);
   $("app").classList.remove("mobile");
 }
 function follow(id) {
@@ -1179,7 +1240,7 @@ function follow(id) {
     const d = JSON.parse(m.data);
     if (d.type === "end") {
       const late = st.steering.length; st.steering = [];      // steering too late for the run: it went first in the queue
-      closeStream(); setLive(null, null); setRunning(false); loadSessions();
+      closeStream(); setLive(null, null); setRunning(false); loadSessions(); refreshPanel(true);
       if (st.queued.length || late) setTimeout(() => { if (st.session && st.session.id === id) openSession(id); }, 250);   // the next queued message has started
       return;
     }
@@ -1200,7 +1261,7 @@ async function sendText(text, how) {     /* how: "steer", "queue" or nothing */
       clearView();
       st.session = { id: r.session, mode: r.mode, effort: r.effort, workspace: r.workspace, title: r.title || text.split("\n")[0].slice(0, 70), approval: r.approval, env: r.env, folders: r.folders };
     }
-    follow(r.session); loadSessions();
+    follow(r.session); loadSessions(); refreshPanel();
     return true;
   } catch (e) {
     if (!st.session) { applyHeader(); toast("Non inviato: " + e.message, 6000); }
@@ -1433,6 +1494,148 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); newChat(); }
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "m" && !$("mic").hidden) { e.preventDefault(); $("mic").click(); }
 });
+
+/* ---------- right panel ---------- */
+const RP_COLORS = { messages: "#4c8dff", tools: "#f0782b", system: "#3ccf7f", skills: "#f0a52b" };
+const RP_LABELS = { messages: "Messaggi", tools: "Strumenti", system: "Prompt di sistema", skills: "Skill caricate" };
+const AV_COLORS = ["#f0a52b", "#6aa6ff", "#3ccf7f", "#f06aa6", "#b38cff", "#4fd1c5", "#ff8a5c", "#c3e05a"];
+let rpTimer = null, rpBusy = false, rpData = null, rpOpenAgents = new Set();
+function rpOn() { return $("app").classList.contains("rp"); }
+function togglePanel(on) {
+  on = on === undefined ? !rpOn() : on;
+  $("app").classList.toggle("rp", on); $("paneltoggle").classList.toggle("on", on);
+  localStorage.setItem("paddock-rpanel", on ? "1" : "0");
+  if (on) refreshPanel(true);
+}
+function refreshPanel(now) {
+  if (!rpOn()) return;
+  clearTimeout(rpTimer);
+  rpTimer = setTimeout(loadPanel, now ? 0 : 400);
+}
+async function loadPanel() {
+  if (!rpOn()) return;
+  if (!st.session) { rpData = null; renderPanel(); return; }
+  if (rpBusy) { refreshPanel(); return; }
+  rpBusy = true;
+  const id = st.session.id;
+  try {
+    const r = await fetch("/api/panel?session=" + encodeURIComponent(id));
+    if (r.ok && st.session && st.session.id === id) { rpData = await r.json(); renderPanel(); }
+  } catch (e) { /* the next event or tick retries */ }
+  rpBusy = false;
+}
+const avSeen = {};
+function avColor(role) {         /* a color per role, in order of appearance: no two of the first eight alike */
+  if (!(role in avSeen)) avSeen[role] = Object.keys(avSeen).length;
+  return role === "coordinatore" ? "#f0a52b" : AV_COLORS[1 + avSeen[role] % (AV_COLORS.length - 1)];
+}
+function rpRow(sw, k, v) {
+  const r = el("div", "rp-row", (sw ? `<span class="sw" style="background:${sw}"></span>` : "") + '<span class="k"></span><span class="v"></span>');
+  r.querySelector(".k").textContent = k; r.querySelector(".v").innerHTML = v; return r;
+}
+function renderPanel() {
+  const d = rpData;
+  const ctxBox = $("rp-ctx"), tokBox = $("rp-tok"), skBox = $("rp-skills"), jobBox = $("rp-jobs"), swBox = $("rp-swarm");
+  for (const b of [ctxBox, tokBox, skBox, jobBox, swBox]) b.innerHTML = "";
+  ctxBox.appendChild(el("div", "rp-h", icon("chip", "sm") + "<span>Contesto</span>"));
+  if (!d) {
+    ctxBox.appendChild(el("div", "rp-empty", "Apri o inizia una chat: qui vedrai contesto, token, skill, comandi in background e lo swarm di agenti."));
+    for (const b of [tokBox, skBox, jobBox, swBox]) b.hidden = true;
+    return;
+  }
+  for (const b of [tokBox, skBox, jobBox, swBox]) b.hidden = false;
+  /* context */
+  const c = d.ctx, pct = c.total ? Math.round(100 * c.used / c.total) : 0;
+  const big = el("div", "rp-big", `<span>Utilizzo pari a ${pct}%</span><small>${kfmt(c.used)} / ${c.total % 1024 ? kfmt(c.total) : c.total / 1024 + "k"}</small>`);
+  ctxBox.appendChild(big);
+  const bar = el("div", "rp-bar");
+  for (const k of ["messages", "tools", "system", "skills"]) {
+    if (!c.parts[k] || !c.total) continue;
+    const i = el("i"); i.style.width = (100 * c.parts[k] / c.total).toFixed(2) + "%"; i.style.background = RP_COLORS[k]; i.title = RP_LABELS[k];
+    bar.appendChild(i);
+  }
+  ctxBox.appendChild(bar);
+  const share = (n) => c.total ? (100 * n / c.total).toFixed(1).replace(".", ",") + "%" : "";
+  for (const k of ["messages", "tools", "system", "skills"])
+    ctxBox.appendChild(rpRow(RP_COLORS[k], RP_LABELS[k], `<b>${kfmt(c.parts[k])}</b> · ${share(c.parts[k])}`));
+  ctxBox.appendChild(rpRow("var(--line2)", "Spazio libero", `<b>${kfmt(c.free)}</b> · ${share(c.free)}`));
+  /* tokens */
+  const t = d.tokens;
+  tokBox.appendChild(el("div", "rp-h", icon("spark", "sm") + `<span>Token usati</span><span class="n">${t.turns} ${t.turns === 1 ? "risposta" : "risposte"}</span>`));
+  tokBox.appendChild(rpRow(null, "Letti (prompt)", `<b>${fmt(t.prompt)}</b>`));
+  tokBox.appendChild(rpRow(null, "Ripresi dalla cache", `<b>${fmt(t.restored)}</b>`));
+  tokBox.appendChild(rpRow(null, "Generati", `<b>${fmt(t.gen)}</b>`));
+  tokBox.appendChild(rpRow(null, "Totale", `<b>${fmt(t.prompt + t.restored + t.gen)}</b>`));
+  if (t.gen_s > 0) tokBox.appendChild(rpRow(null, "Velocità media · ultima", `<b>${(t.gen / t.gen_s).toFixed(1).replace(".", ",")}</b> · ${String(t.last_tps).replace(".", ",")} tok/s`));
+  /* skills */
+  const sk = d.skills;
+  skBox.appendChild(el("div", "rp-h", icon("bulb", "sm") + `<span>Skill</span><span class="n">${sk.used.length} ${sk.used.length === 1 ? "usata" : "usate"} · ${sk.available} disponibili</span>`));
+  if (!sk.used.length) skBox.appendChild(el("div", "rp-empty", d.mode === "chat" ? "In modalità Chat non si usano skill: passa ad Agente o Squadra." : "Nessuna skill usata in questa chat."));
+  for (const k of sk.used) skBox.appendChild(rpRow(null, k.name, `<b>${k.count}×</b>${k.agents.length ? " · " + esc(k.agents.join(", ")) : ""}`));
+  if (sk.names.length) {
+    const det = el("details", "rp-more", `<summary>Mostra le ${sk.names.length} skill disponibili</summary><div class="names"></div>`);
+    const nb = det.querySelector(".names");
+    for (const n of sk.names) { const x = el("span"); x.textContent = n; nb.appendChild(x); }
+    skBox.appendChild(det);
+  }
+  /* background commands */
+  const run = d.jobs.filter((j) => j.running);
+  jobBox.appendChild(el("div", "rp-h", icon("term", "sm") + `<span>Comandi in background</span><span class="n">${run.length} ${run.length === 1 ? "attivo" : "attivi"} · ${d.jobs.length} in tutto</span>`));
+  if (!d.jobs.length) jobBox.appendChild(el("div", "rp-empty", "Nessun comando in background."));
+  for (const j of d.jobs.slice(0, 12)) {
+    const dot = j.running ? "work" : (j.code === 0 ? "" : "wait");
+    const r = el("div", "rp-job", `<span class="dot ${dot}" style="${!j.running && j.code === 0 ? "background:var(--ok)" : ""}"></span><code></code><span class="d"></span>`);
+    r.querySelector("code").textContent = j.id + "  " + j.command; r.title = j.command;
+    r.querySelector(".d").textContent = j.running ? fmtDur(Date.now() / 1000 - j.started)
+      : (j.stopped ? "fermato" : "uscita " + j.code) + " · " + fmtDur((j.ended || j.started) - j.started);
+    if (j.running) {
+      const b = el("button", "ib", icon("x", "sm")); b.title = "Ferma il comando";
+      b.onclick = async () => {
+        if (!confirm("Fermare il comando " + j.id + "?")) return;
+        try { await post("/api/job_stop", { session: d.session, id: j.id }); } catch (e) { toast("Non fermato: " + e.message, 5000); }
+        refreshPanel(true);
+      };
+      r.appendChild(b);
+    }
+    jobBox.appendChild(r);
+  }
+  /* swarm */
+  const sw = d.swarm, n = sw.agents.length;
+  swBox.appendChild(el("div", "rp-h", icon("users", "sm") + `<span>Swarm multiagente</span><span class="n">${n ? n + " agenti" : ""}</span>`));
+  if (!n && !sw.board.length) {
+    swBox.appendChild(el("div", "rp-empty", d.mode === "team" ? "Il coordinatore non ha ancora avviato agenti." :
+      "Nessun agente avviato. In modalità Squadra un coordinatore divide il lavoro fra più agenti che condividono una bacheca; in modalità Agente l'agente può avviare subagenti o una squadra (/team)."));
+  } else {
+    const sum = el("div", "rp-sum", `<span><b>${sw.running}</b> al lavoro</span><span><b>${sw.done}</b> ${sw.done === 1 ? "finito" : "finiti"}</span><span><b>${sw.board.length}</b> note in bacheca</span>`);
+    swBox.appendChild(sum);
+    const LBL = { running: "al lavoro", done: "finito", error: "errore", stopped: "fermato" };
+    const ids = new Set(sw.agents.map((a) => a.id));
+    for (const a of sw.agents) {
+      const lead = a.kind === "lead", role = lead ? "coordinatore" : a.role;
+      const card = el("div", "rp-agent" + (a.parent && ids.has(a.parent) ? " child" : "") + (rpOpenAgents.has(a.id) ? " open" : ""),
+        `<div class="top"><span class="av"></span><span class="role"></span><span class="st ${a.status}"></span></div><div class="task"></div><div class="meta"></div><div class="rep"></div>`);
+      const av = card.querySelector(".av"); av.style.background = avColor(role); av.textContent = role.slice(0, 1).toUpperCase();
+      card.querySelector(".role").textContent = "@" + role + (a.readonly ? " · sola lettura" : "");
+      card.querySelector(".st").textContent = (a.status === "running" ? "● " : "") + (LBL[a.status] || a.status);
+      card.querySelector(".task").textContent = a.task;
+      card.querySelector(".meta").textContent = `${a.tools} ${a.tools === 1 ? "strumento" : "strumenti"} · ${fmt(a.gen)} token generati` + (a.status === "running" && a.last ? ` · ora: ${a.last}` : "");
+      card.querySelector(".rep").textContent = a.report ? "Rapporto: " + a.report : "Ancora nessun rapporto.";
+      card.onclick = () => { card.classList.toggle("open"); if (card.classList.contains("open")) rpOpenAgents.add(a.id); else rpOpenAgents.delete(a.id); };
+      swBox.appendChild(card);
+    }
+    if (sw.board.length) {
+      swBox.appendChild(el("div", "rp-sub", "Bacheca"));
+      for (const b of sw.board.slice().reverse()) {
+        const x = el("div", "rp-note", "<b></b> <span></span>");
+        x.querySelector("b").textContent = "@" + b.who; x.querySelector("span").textContent = b.text; swBox.appendChild(x);
+      }
+    }
+  }
+}
+$("paneltoggle").onclick = () => togglePanel();
+document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.shiftKey && (e.key === "P" || e.key === "p")) { e.preventDefault(); togglePanel(); } });
+setInterval(() => { if (rpOn() && st.session && (st.running || (rpData && rpData.jobs.some((j) => j.running)))) loadPanel(); }, 3000);
+if (localStorage.getItem("paddock-rpanel") === "1") togglePanel(true);
 (async () => { await loadEnvs(); await loadInfo(); applyHeader(); loadSessions(); })();
 applyHeader();
 $("input").focus();

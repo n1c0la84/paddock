@@ -16,7 +16,8 @@ into the context there, as the result of a skill call. The model gets no list of
 by itself, so skills that are not used cost nothing.
 
 Which skills exist is said by a JSON file, ~/.paddock/skills.json, made the first time by looking in
-~/.paddock/skills and ~/.agents/skills (shared with other agents, as installed by `npx skills`):
+~/.paddock/skills and ~/.agents/skills (shared with other agents, as installed by `npx skills`), and made again
+when one of those folders changes, so the skills installed there later are inherited too:
 
     {"folders": ["~/.paddock/skills", "~/.agents/skills"],
      "skills": [{"name": "grilling", "description": "...", "path": "C:/Users/.../grilling/SKILL.md"}, ...]}
@@ -84,9 +85,28 @@ def scan(folder):
     return out
 
 
+def _stale(path):
+    """True when a folder of the index, or one of its skill folders, is newer than the index file."""
+    try:
+        t = os.path.getmtime(path)
+        with open(path, encoding="utf-8") as f:
+            folders = json.load(f).get("folders") or DEFAULT_FOLDERS
+    except (OSError, ValueError):
+        return True
+    for d in folders:
+        d = os.path.expanduser(d)
+        try:
+            if os.path.getmtime(d) > t or any(e.is_dir() and e.stat().st_mtime > t for e in os.scandir(d)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def read_index(path=INDEX):
-    """The skills listed in the index file; the file is made on first use."""
-    if not os.path.isfile(path):
+    """The skills listed in the index file; the file is made on first use, and made again when one of its folders
+    changed since (a skill installed in ~/.agents/skills by another agent shows up on its own)."""
+    if not os.path.isfile(path) or _stale(path):
         index(path)
     try:
         with open(path, encoding="utf-8") as f:

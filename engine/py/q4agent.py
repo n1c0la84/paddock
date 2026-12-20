@@ -970,6 +970,102 @@ class Agent:
             return {"state": "idle", "queue_pos": 0, "pending": n, "jobs": jobs}
         return {"state": r.state, "queue_pos": r.queue_pos, "pending": n, "jobs": jobs}
 
+    # ---- side panel: context, tokens, skills, background commands and the swarm of a chat ----
+    def _head_parts(self, s):
+        """(system, tools) token counts of the root prompt of session s, as _user_message builds it."""
+        key = (s.kind(), s.effort, tuple(s.tools), s.workspace, tuple(s.folders))
+        hc = self.__dict__.setdefault("_headc", {})
+        if key not in hc:
+            c = Conv(s.kind(), s.effort, s.workspace, [n for n in s.tools if n in SCHEMAS or n in self.mcp.map])
+            system = {"agent": AGENT_SYSTEM, "lead": LEAD_SYSTEM}.get(s.kind())
+            if system:
+                system = system.format(ws=s.workspace, lines=READ_DEFAULT_LINES)
+                if len(s.folders) > 1:
+                    system += "\n\n" + self._folders_note(s)
+            try:
+                full = len(self._head(c, system)) if (system or c.tools) else 0
+                bare = c.tools; c.tools = []
+                sys_n = len(self._head(c, system)) if system else 0
+                c.tools = bare
+            except Exception:
+                full = sys_n = 0
+            hc[key] = (sys_n, max(0, full - sys_n))
+        return hc[key]
+
+    def panel(self, sid):
+        """What the GUI's right panel shows for a chat, from its saved items and the run in progress."""
+        s = self.get(sid)
+        if not s:
+            return None
+        r = self.runs.get(sid)
+        events = list(s.items) + (list(r.events) if r and not r.done else [])
+        ctx = self.srv.args.ctx
+        used = len(self.roots[sid].tokens) if sid in self.roots else len(s.tokens)
+        tok = {"prompt": 0, "gen": 0, "restored": 0, "turns": 0, "gen_s": 0.0, "last_tps": 0.0}
+        skills, agents, order, calls = {}, {}, [], {}
+        skill_tok = 0
+        for d in events:
+            t = d.get("type")
+            a = d.get("agent", "")
+            if t == "stats":
+                tok["prompt"] += max(0, int(d.get("fed", 0) or 0) - int(d.get("restored", 0) or 0))
+                tok["restored"] += int(d.get("restored", 0) or 0)
+                tok["gen"] += int(d.get("gen", 0) or 0)
+                tok["gen_s"] += float(d.get("gen_s", 0) or 0)
+                tok["turns"] += 1
+                if d.get("gen_s"):
+                    tok["last_tps"] = round(d["gen"] / d["gen_s"], 1)
+                if a in agents:
+                    agents[a]["gen"] += int(d.get("gen", 0) or 0)
+                    if d.get("ctx_used"):
+                        agents[a]["ctx_used"] = d["ctx_used"]
+            elif t == "tool_call":
+                calls[d.get("id")] = d
+                if d.get("name") == "skill":
+                    n = str((d.get("args") or {}).get("name", "?"))
+                    k = skills.setdefault(n, {"name": n, "count": 0, "agents": []})
+                    k["count"] += 1
+                    who = agents[a]["role"] if a in agents else "agente"
+                    if who not in k["agents"]:
+                        k["agents"].append(who)
+                if a in agents:
+                    agents[a]["tools"] += 1
+                    agents[a]["last"] = d.get("name")
+            elif t == "tool_result":
+                cd = calls.get(d.get("id"))
+                if cd and cd.get("name") == "skill" and d.get("ok") and not a:
+                    skill_tok += len(d.get("output") or "") // 4
+            elif t == "agent_start":
+                agents[a] = {"id": a, "parent": d.get("parent", ""), "role": d.get("role") or "agente",
+                             "kind": d.get("kind"), "task": d.get("task", ""), "readonly": bool(d.get("readonly")),
+                             "status": "running", "tools": 0, "gen": 0, "ctx_used": 0, "last": "", "report": ""}
+                order.append(a)
+            elif t == "agent_end" and a in agents:
+                agents[a]["status"] = "done"
+                agents[a]["report"] = (d.get("report") or "")[:600]
+            elif t == "error" and a in agents:
+                agents[a]["status"] = "error"
+        if not (r and not r.done):          # a run that ended without agent_end (stopped): not running any more
+            for x in agents.values():
+                if x["status"] == "running":
+                    x["status"] = "stopped"
+        sys_n, tools_n = self._head_parts(s) if s.tokens or sid in self.roots else (0, 0)
+        skill_tok = min(skill_tok, max(0, used - sys_n - tools_n))
+        msgs = max(0, used - sys_n - tools_n - skill_tok)
+        jobs = sorted((j.info() for j in self.jobs.of(sid)), key=lambda j: -j["started"])
+        avail = q4skills.find(s.workspace, self.skill_dirs)
+        return {"session": sid, "mode": s.mode, "state": self.state_of(sid)["state"],
+                "ctx": {"total": ctx, "used": used, "free": max(0, ctx - used),
+                        "parts": {"system": sys_n, "tools": tools_n, "skills": skill_tok, "messages": msgs}},
+                "tokens": tok,
+                "skills": {"used": sorted(skills.values(), key=lambda k: -k["count"]), "available": len(avail),
+                           "names": sorted(avail)},
+                "jobs": jobs,
+                "swarm": {"agents": [agents[a] for a in order], "board": s.board[-60:],
+                          "running": sum(x["status"] == "running" for x in agents.values()),
+                          "done": sum(x["status"] == "done" for x in agents.values())},
+                "goal": s.goal}
+
     def pending_of(self, sid):
         return [dict(m) for m in self.pending.get(sid, ())]
 

@@ -786,6 +786,10 @@ def make_handler(srv):
                 return self._json(200, {"envs": srv.agent.envs()})
             if p == "/api/sessions":
                 return self._json(200, {"sessions": srv.agent.list()})
+            if p == "/api/panel":                   # the right panel of a chat: context, tokens, skills, jobs, swarm
+                sid = urllib.parse.parse_qs(self.path.partition("?")[2]).get("session", [""])[0]
+                d = srv.agent.panel(sid) if sid else None
+                return self._json(200, d) if d else self._json(404, {"error": {"message": "no such session"}})
             if p.startswith("/api/sessions/"):
                 s = srv.agent.get(p.rsplit("/", 1)[1])
                 if not s:
