@@ -13,6 +13,7 @@ static inline void at_store(q4e_atomic64 *a, int64_t v) { InterlockedExchange64(
 #else
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 typedef volatile int64_t q4e_atomic64;
 static inline int64_t at_add(q4e_atomic64 *a, int64_t v) { return __atomic_fetch_add(a, v, __ATOMIC_SEQ_CST); }
 static inline int64_t at_load(q4e_atomic64 *a) { return __atomic_load_n(a, __ATOMIC_ACQUIRE); }

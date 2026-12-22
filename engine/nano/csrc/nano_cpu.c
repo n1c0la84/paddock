@@ -1,4 +1,6 @@
+#ifdef _MSC_VER
 #include <intrin.h>
+#endif
 /* Routed experts of Mistral 5 Nano on the CPU, from the official MXFP4 weights (no requantization).
  *
  * An expert: w1 [F=4096 rows x E=768] and w2 [E rows x F], each row cols/2 bytes of E2M1 pairs (low nibble =
@@ -6,8 +8,8 @@
  *
  * Dot of a row with an activation quantized to int8 per block of 32 (scale d): the 16 nibble bytes of a block
  * become 32 int8 = 2 * E2M1 value through a byte table (vpshufb), the activation block is stored with its even
- * elements first and its odd ones after so the [low | high] nibble vector lines up with it, and vpdpbusd sums the
- * products. 8 blocks at a time: the E8M0 scale byte shifted into a float's exponent is exactly 2^(s-127).
+ * elements first and its odd ones after so the [low | high] nibble vector lines up with it.
+ * 8 blocks at a time: the E8M0 scale byte shifted into a float's exponent is exactly 2^(s-127).
  *
  * nano_moe runs any number of tokens grouped by expert: work unit = (expert, chunk of rows), each row read once
  * and dotted with every token of that expert. Phase A (w1, then the activation of h and its quantization per item),
@@ -84,8 +86,37 @@ static void quant_blocks_at(const float *x, int n, blk *q, float *d, int b0, int
     }
 }
 
+/* Select at build time so the AVX2 binary has no dependency on VNNI. MSVC
+ * builds with /arch:AVX2 even when the explicit VNNI intrinsics are enabled. */
+#if defined(__AVXVNNI__) || defined(NANO_AVXVNNI)
+#define NANO_USE_VNNI 1
+#else
+#define NANO_USE_VNNI 0
+#endif
+
+static inline __m256i dot_mxfp4_pair(__m256i lo, __m256i even, __m256i hi, __m256i odd) {
+#if NANO_USE_VNNI
+    return _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, even), hi, odd);
+#else
+    /* Only valid for our biased E2M1 table. Even with -128 activations, the
+     * pair sums fit in int16 (2*24*128), as does their sum (4*24*128).
+     * Combine before widening to share one madd across the two halves. */
+    const __m256i a = _mm256_maddubs_epi16(lo, even);
+    const __m256i b = _mm256_maddubs_epi16(hi, odd);
+    return _mm256_madd_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1));
+#endif
+}
+
+static inline __m256i dot_q2_acc(__m256i acc, __m256i pairs, __m256i scales) {
+#if NANO_USE_VNNI
+    return _mm256_dpwssd_avx_epi32(acc, pairs, scales);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, scales));
+#endif
+}
+
 /* row: nb blocks of 16 nibble bytes; sc: nb E8M0 bytes; nb multiple of 8. The E2M1 values (doubled) + 12 are
- * unsigned bytes 0..24, so one dpbusd per 32 values; the +12 comes back out through d[nb..]. */
+ * unsigned bytes 0..24, and the +12 comes back out through d[nb..]. */
 static inline float dot_row(const uint8_t *row, const uint8_t *sc, const blk *x, const float *xs, int nb) {
     const __m256i lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
                                          12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
@@ -102,8 +133,9 @@ static inline float dot_row(const uint8_t *row, const uint8_t *sc, const blk *x,
             const __m256i w = _mm256_loadu_si256((const __m256i *)(row + 16 * (b + 2 * p)));
             const __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(w, m4));
             const __m256i hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w, 4), m4));
-            P[p] = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, _mm256_load_si256((const __m256i *)x[b + 2 * p].qs)),
-                                           hi, _mm256_load_si256((const __m256i *)x[b + 2 * p + 1].qs));
+            const __m256i even = _mm256_loadu_si256((const __m256i *)x[b + 2 * p].qs);
+            const __m256i odd = _mm256_loadu_si256((const __m256i *)x[b + 2 * p + 1].qs);
+            P[p] = dot_mxfp4_pair(lo, even, hi, odd);
         }
         acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(P[0]), _mm256_permutevar8x32_ps(cs, i0), acc);
         acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(P[1]), _mm256_permutevar8x32_ps(cs, i1), acc);
@@ -152,7 +184,7 @@ static inline float dot_q2k(const uint8_t *row, const blk256 *x, int nsb) {
         const __m256i pm = _mm256_madd_epi16(mn, _mm256_loadu_si256((const __m256i *)x[b].bs));
         const __m256i q0 = _mm256_loadu_si256((const __m256i *)(row + 20)), q1 = _mm256_loadu_si256((const __m256i *)(row + 52));
         const int8_t *xq = x[b].qs;
-#define STEP(acc_, qv, k, h, ctl) acc_ = _mm256_dpwssd_avx_epi32(acc_, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qv, 2 * (k)), m3), \
+#define STEP(acc_, qv, k, h, ctl) acc_ = dot_q2_acc(acc_, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qv, 2 * (k)), m3), \
             _mm256_loadu_si256((const __m256i *)(xq + 64 * (k) + 32 * (h)))), _mm256_shuffle_epi8(scb, ctl))
         __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
         STEP(s0, q0, 0, 0, c00); STEP(s1, q1, 0, 1, c01);
@@ -303,6 +335,7 @@ static void worker(void *arg, int tid, int nth) {
 #define DEC_T 4
 static volatile int64_t a_done[MAX_ITEMS];
 static void worker_dec(void *arg, int tid, int nth) {
+    (void)tid; (void)nth;
     job_t *j = arg;
     blk lxq[DEC_T * BE]; float lxd[DEC_T * 2 * BE]; blk256 lxq2[DEC_T * (E / 256)];
     for (int t = 0; t < j->nt; t++) {
@@ -421,7 +454,7 @@ static void worker_warm(void *ctx, int tid, int nth) {
         }
     }
 }
-__declspec(dllexport) void nano_cache_warm(int n, const uint8_t *const *p, const size_t *len, volatile unsigned *flag, unsigned want) {
+EXPORT void nano_cache_warm(int n, const uint8_t *const *p, const size_t *len, volatile unsigned *flag, unsigned want) {
     if (!pool || n <= 0) return;
     warm_job j = {n, p, len, flag, want, 0};
     for (int i = 0; i < n; i++) j.total += len[i];
@@ -430,7 +463,7 @@ __declspec(dllexport) void nano_cache_warm(int n, const uint8_t *const *p, const
 
 #ifdef Q4E_UMWAIT
 extern int q4e_umwait;
-__declspec(dllexport) void nano_set_umwait(int on) { q4e_umwait = on; }
+EXPORT void nano_set_umwait(int on) { q4e_umwait = on; }
 #else
-__declspec(dllexport) void nano_set_umwait(int on) { (void)on; }
+EXPORT void nano_set_umwait(int on) { (void)on; }
 #endif

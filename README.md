@@ -1,5 +1,7 @@
 # paddock
 
+**Fork update** — [Nano CPU experts on AVX2 + FMA](engine/nano/CPU_KERNELS.md) includes a standalone Linux test, benchmark and Windows build option. The full application still depends on Windows. The laptop results below are from upstream.
+
 I have a gaming laptop: an RTX 4060 with 8 GB of video memory, a Core Ultra 9
 185H, 32 GB of RAM. Nothing special. I wanted to run a real model on it, not a
 toy. paddock runs Mistral 5 Nano (NemoChonk-Nano-95B-A7B): 95 billion
