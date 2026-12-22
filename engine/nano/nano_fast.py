@@ -4,6 +4,7 @@
   tier 2, the rarest, read from the official safetensors when a token picks one.
 While the CPU computes the routed experts the GPU computes the shared expert.
 """
+import errno
 import collections, concurrent.futures, ctypes, json, os, threading, time
 import numpy as np
 import torch
@@ -13,7 +14,7 @@ import nano_ref as R, nano_gen as G, fp8gemv
 
 D = r"C:\Users\silve\models\nemochonk\nano"
 PD = r"C:\Users\silve\models\nemochonk\nano_paddock"
-DLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nano", "nano_cpu.dll")
+DLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nano", "nano_cpu.dll" if os.name == "nt" else "nano_cpu.so")
 P = ctypes.POINTER(ctypes.c_void_p)
 
 
@@ -167,13 +168,14 @@ class _OVERLAPPED(ctypes.Structure):
                 ("OffsetHigh", ctypes.c_ulong), ("hEvent", ctypes.c_void_p)]
 
 
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.CreateFileW.restype = ctypes.c_void_p
-_k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-_k32.VirtualAlloc.restype = ctypes.c_void_p
-_k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
-_k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
-_k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+if os.name == "nt":
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateFileW.restype = ctypes.c_void_p
+    _k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    _k32.VirtualAlloc.restype = ctypes.c_void_p
+    _k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+    _k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    _k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
 _BUF = 3342336 + 2 * 4096        # one MXFP4 expert, aligned to pages at both ends
 
 
@@ -225,6 +227,7 @@ class Fast(G.Gen):
         self.n_ssd = self.n_tok_items = self.n_hit = 0
         self.cache = collections.OrderedDict()   # LRU of the SSD-tier experts read recently
         self._pool, self._plock = [], threading.Lock()
+        self._pinned = {}
         self.cache_n = int(ssd_cache_mb / 3.2)
         self.t_cpu = self.t_ssd = self.t_wait = 0.0
         self.multi_max = 64                      # chunks up to this many tokens go through the paged cache
@@ -324,46 +327,87 @@ class Fast(G.Gen):
         fn = m[0][0]
         a0 = m[0][1] & ~4095
         n = (m[3][2] - a0 + 4095) & ~4095
-        hs = getattr(self._tl, "uh", None)
-        if hs is None:
-            hs = self._tl.uh = {}
-        if fn not in hs:
-            hs[fn] = _k32.CreateFileW(os.path.join(self.dir, fn), 0x80000000, 1, None, 3, 0x20000000, None)
-        buf = self._buf_get(n)
-        got = ctypes.c_ulong()
-        ov = _OVERLAPPED(); ov.Offset = a0 & 0xFFFFFFFF; ov.OffsetHigh = a0 >> 32
-        if not _k32.ReadFile(hs[fn], buf, n, ctypes.byref(got), ctypes.byref(ov)) or got.value < m[3][2] - a0:
-            raise OSError(f"unbuffered read of {k}: {ctypes.get_last_error()}")
+        buf = self._read_into(os.path.join(self.dir, fn), a0, n, m[3][2] - a0)
         x = Exp(np.frombuffer((ctypes.c_uint8 * (t[2] - t[1])).from_address(buf + t[1] - a0), np.uint8) for t in m)
         x.buf = buf
         return x
+
+    def _read_into(self, path, offset, n, required, run=False):
+        """One positioned read into a pooled page-aligned CUDA host buffer."""
+        if not run and n > _BUF:
+            raise ValueError("expert exceeds read buffer")
+        hs = getattr(self._tl, "uh", None)
+        if hs is None:
+            hs = self._tl.uh = {}
+        if path not in hs:
+            if os.name == "nt":
+                hs[path] = _k32.CreateFileW(path, 0x80000000, 1, None, 3, 0x20000000, None)
+            else:
+                direct = int(os.environ.get("NANO_DIRECT", "1"))
+                try:
+                    fd = os.open(path, os.O_RDONLY | (os.O_DIRECT if direct else 0))
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                        raise
+                    fd = os.open(path, os.O_RDONLY)
+                hs[path] = os.fdopen(fd, "rb", buffering=0)
+        buf = self._run_get() if run else self._buf_get(n)
+        try:
+            if os.name == "nt":
+                ov = _OVERLAPPED()
+                ov.Offset, ov.OffsetHigh = offset & 0xFFFFFFFF, offset >> 32
+                got = ctypes.c_ulong()
+                if not _k32.ReadFile(hs[path], buf, n, ctypes.byref(got), ctypes.byref(ov)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                count = got.value
+            else:
+                view = memoryview((ctypes.c_ubyte * n).from_address(buf)).cast("B")
+                count = 0
+                while count < required:
+                    got = os.preadv(hs[path].fileno(), [view[count:]], offset + count)
+                    if not got:
+                        break
+                    count += got
+            if count < required:
+                raise EOFError(f"{path} at {offset}: expected {required} bytes, got {count}")
+        except BaseException:
+            self._free_buffer(buf)
+            raise
+        return buf
+
+    def _alloc_buffer(self, n):
+        if os.name != "nt":
+            # PyTorch owns the pinned allocation. Keep the tensor alive until
+            # the last view is returned, and align the read for O_DIRECT.
+            owner = torch.empty(n + 4095, dtype=torch.uint8, pin_memory=True)
+            addr = (owner.data_ptr() + 4095) & ~4095
+            self._pinned[addr] = owner
+            return addr
+        b = _k32.VirtualAlloc(None, n, 0x3000, 4)
+        if not b:
+            raise MemoryError("VirtualAlloc")
+        torch.cuda.cudart().cudaHostRegister(b, n, 0)
+        return b
+
+    def _free_buffer(self, b):
+        if os.name == "nt":
+            torch.cuda.cudart().cudaHostUnregister(b)
+            _k32.VirtualFree(b, 0, 0x8000)
+        else:
+            del self._pinned[b]
 
     def _buf_get(self, n):
         with self._plock:
             if self._pool:
                 return self._pool.pop()
-        b = _k32.VirtualAlloc(None, _BUF, 0x3000, 4)
-        if not b:
-            raise MemoryError("VirtualAlloc")
-        torch.cuda.cudart().cudaHostRegister(b, _BUF, 0)      # pinned: asynchronous copies to the GPU
-        return b
+        return self._alloc_buffer(_BUF)
 
     def _m_load(self, k):
         """One expert of the paged layout (experts_m.bin, exp_bytes at a page-aligned offset) with one unbuffered read
         into a pinned buffer of the pool; .buf is its address."""
         fi, a0 = self.io_ent[k]
         fn = self.io_fns[fi]
-        hs = getattr(self._tl, "uh", None)
-        if hs is None:
-            hs = self._tl.uh = {}
-        if fn not in hs:
-            hs[fn] = _k32.CreateFileW(fn, 0x80000000, 1, None, 3, 0x20000000, None)
-        n = (self.exp_bytes + 4095) & ~4095
-        buf = self._buf_get(n)
-        got = ctypes.c_ulong()
-        ov = _OVERLAPPED(); ov.Offset = a0 & 0xFFFFFFFF; ov.OffsetHigh = a0 >> 32
-        if not _k32.ReadFile(hs[fn], buf, n, ctypes.byref(got), ctypes.byref(ov)) or got.value < self.exp_bytes:
-            raise OSError(f"unbuffered read of {k}: {ctypes.get_last_error()}")
+        buf = self._read_into(fn, a0, (self.exp_bytes + 4095) & ~4095, self.exp_bytes)
         x = _MB(); x.buf = buf
         return x
 
@@ -401,17 +445,8 @@ class Fast(G.Gen):
         """Experts es (ascending, one layer, neighbours in experts_m.bin) with one unbuffered read; e -> _MB."""
         fi, a0 = self.io_ent[(L, es[0])]
         fn = self.io_fns[fi]
-        hs = getattr(self._tl, "uh", None)
-        if hs is None:
-            hs = self._tl.uh = {}
-        if fn not in hs:
-            hs[fn] = _k32.CreateFileW(fn, 0x80000000, 1, None, 3, 0x20000000, None)
         n = (es[-1] - es[0] + 1) * self.exp_bytes
-        buf = self._run_get()
-        got = ctypes.c_ulong()
-        ov = _OVERLAPPED(); ov.Offset = a0 & 0xFFFFFFFF; ov.OffsetHigh = a0 >> 32
-        if not _k32.ReadFile(hs[fn], buf, n, ctypes.byref(got), ctypes.byref(ov)) or got.value < n:
-            raise OSError(f"unbuffered read of {L}:{es}: {ctypes.get_last_error()}")
+        buf = self._read_into(fn, a0, n, n, run=True)
         run = _Run(buf, len(es)); out = {}
         for e in es:
             x = _MB(); x.buf = buf + (e - es[0]) * self.exp_bytes; x.run = run; out[e] = x
@@ -423,11 +458,7 @@ class Fast(G.Gen):
             if rp:
                 return rp.pop()
         nb = int(os.environ.get("NANO_RUN", "6")) * self.exp_bytes
-        b = _k32.VirtualAlloc(None, nb, 0x3000, 4)
-        if not b:
-            raise MemoryError("VirtualAlloc")
-        torch.cuda.cudart().cudaHostRegister(b, nb, 0)
-        return b
+        return self._alloc_buffer(nb)
 
     def _buf_put(self, x):
         with self._plock:
@@ -439,20 +470,18 @@ class Fast(G.Gen):
             self._pool.append(x.buf)
 
     def _pool_release(self, keep=None):
-        """Gives the pinned read buffers above keep (NANO_POOLKEEP, 16) back to Windows: a long prefill reads ahead whole
+        """Gives the pinned read buffers above keep (NANO_POOLKEEP, 16) back to the allocator: a long prefill reads ahead whole
         layers of cold experts (~2 GB of pinned, unpageable buffers), which would otherwise stay locked in RAM and push
         out the expert cache and the other programs."""
         keep = int(os.environ.get("NANO_POOLKEEP", "16")) if keep is None else keep
         with self._plock:
             extra, self._pool = self._pool[keep:], self._pool[:keep]
         for b in extra:
-            torch.cuda.cudart().cudaHostUnregister(b)
-            _k32.VirtualFree(b, 0, 0x8000)          # MEM_RELEASE
+            self._free_buffer(b)
         with self._plock:
             rp, self.__dict__["_rpool"] = self.__dict__.get("_rpool", []), []
         for b in rp:                                 # the coalesced-read buffers: all of them (a new prefill makes them again)
-            torch.cuda.cudart().cudaHostUnregister(b)
-            _k32.VirtualFree(b, 0, 0x8000)
+            self._free_buffer(b)
         return len(extra) + len(rp)
 
     def _cache_trim(self):
@@ -563,6 +592,8 @@ class Fast(G.Gen):
     def keep_resident(self, min_gb, max_gb, hard=False):
         """Asks Windows to keep at least min_gb of this process in RAM (its working set): without it the experts' pages
         are trimmed after the prefill and the decode takes ~36k soft page faults per token. Per process, ends with it."""
+        if os.name != "nt":
+            return False
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.GetCurrentProcess.restype = ctypes.c_void_p
         k32.SetProcessWorkingSetSizeEx.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint32]

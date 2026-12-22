@@ -8,6 +8,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define NANO_GPU_API extern "C" __declspec(dllexport)
+#else
+#define NANO_GPU_API extern "C"
+#endif
+
 __global__ void fp8_gemv(const float *__restrict__ x, const uint8_t *__restrict__ q, const __nv_bfloat16 *__restrict__ s,
                          float *__restrict__ y, int R, int C) {
     extern __shared__ float xs[];
@@ -34,7 +40,7 @@ __global__ void fp8_gemv(const float *__restrict__ x, const uint8_t *__restrict_
     if (lane == 0) y[r] = acc;
 }
 
-extern "C" __declspec(dllexport) int nano_fp8_gemv(const float *x, const uint8_t *q, const __nv_bfloat16 *s, float *y, int R, int C,
+NANO_GPU_API int nano_fp8_gemv(const float *x, const uint8_t *q, const __nv_bfloat16 *s, float *y, int R, int C,
                                                     void *stream) {
     if (C % 32) return 1;
     const int warps = C > 4096 ? 32 : 8;       /* a long x fills shared memory: more warps per block keep loads in flight */
@@ -117,7 +123,7 @@ __global__ void moe_b(const int64_t *ids, const float *wts, const int *slot, con
     }
 }
 
-extern "C" __declspec(dllexport) int nano_moe_gpu(const int64_t *ids, const float *wts, const int *slot, int topk,
+NANO_GPU_API int nano_moe_gpu(const int64_t *ids, const float *wts, const int *slot, int topk,
                                                    const uint8_t *w1q, const uint8_t *w1s, const uint8_t *w2q, const uint8_t *w2s,
                                                    const float *lat, float *h, float *out, float c, void *stream) {
     cudaStream_t st = (cudaStream_t)stream;
@@ -173,7 +179,7 @@ __global__ void gdp_scan(float *S, const float *q, const float *k, const float *
     for (int i = 0; i < 32; i++) Sh[i] = s[i];
 }
 
-extern "C" __declspec(dllexport) int nano_gdp_scan(float *S, const float *q, const float *k, const float *v, const float *g,
+NANO_GPU_API int nano_gdp_scan(float *S, const float *q, const float *k, const float *v, const float *g,
                                                     const float *beta, float *out, int T, int H, int N, void *stream) {
     gdp_scan<<<H, 256, 0, (cudaStream_t)stream>>>(S, q, k, v, g, beta, out, T, H, N);
     return cudaGetLastError() != cudaSuccess;
@@ -182,7 +188,7 @@ extern "C" __declspec(dllexport) int nano_gdp_scan(float *S, const float *q, con
 /* ---- one CUDA graph per token: the GPU hands each MoE layer's routing to the CPU through mapped host memory and
  * waits there for the routed experts' sum, so the whole token is one launch and the CPU never calls the driver.
  * flags[0] is written by the GPU (layers posted), flags[1] by the CPU (layers answered); both count up forever. */
-extern "C" __declspec(dllexport) int nano_mapped_alloc(size_t bytes, void **host, void **dev) {
+NANO_GPU_API int nano_mapped_alloc(size_t bytes, void **host, void **dev) {
     if (cudaHostAlloc(host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return -1;
     memset(*host, 0, bytes);
     return cudaHostGetDevicePointer(dev, *host, 0) == cudaSuccess ? 0 : -2;
@@ -209,13 +215,13 @@ __global__ void k_wait(volatile unsigned *flags, const unsigned *tick, unsigned 
 }
 
 /* tick: a device counter the graph reads (the host advances it by 64 per token before the launch) */
-extern "C" __declspec(dllexport) int nano_post(const float *src, float *dst_mapped, int n, unsigned *flags_mapped,
+NANO_GPU_API int nano_post(const float *src, float *dst_mapped, int n, unsigned *flags_mapped,
                                                const unsigned *tick, unsigned add, cudaStream_t st) {
     k_post<<<1, 256, 0, st>>>(src, dst_mapped, n, flags_mapped, tick, add);
     return cudaGetLastError() != cudaSuccess;
 }
 
-extern "C" __declspec(dllexport) int nano_wait(unsigned *flags_mapped, const unsigned *tick, unsigned add,
+NANO_GPU_API int nano_wait(unsigned *flags_mapped, const unsigned *tick, unsigned add,
                                                const float *src_mapped, float *dst, int n, cudaStream_t st) {
     k_wait<<<1, 256, 0, st>>>(flags_mapped, tick, add, src_mapped, dst, n);
     return cudaGetLastError() != cudaSuccess;
@@ -970,7 +976,7 @@ __global__ void k_exp_deq(const uint8_t *src, long long stride, int fmt, __nv_bf
         *(__nv_bfloat162 *)(o + (size_t)r * 4096 + col) = __floats2bfloat162_rn(c_e2m1[q & 15] * sc, c_e2m1[q >> 4] * sc);
     }
 }
-extern "C" __declspec(dllexport) int nano_exp_deq(const uint8_t *src, int n, long long stride, int fmt, void *w1, void *w2, void *s) {
+NANO_GPU_API int nano_exp_deq(const uint8_t *src, int n, long long stride, int fmt, void *w1, void *w2, void *s) {
     const long long tot = 4096LL * 384 + (fmt == 2 ? 768LL * 1024 : 768LL * 2048);
     dim3 grid((unsigned)((tot + 255) / 256), n);
     k_exp_deq<<<grid, 256, 0, (cudaStream_t)s>>>(src, stride, fmt, (__nv_bfloat16 *)w1, (__nv_bfloat16 *)w2);
@@ -986,7 +992,7 @@ __global__ void k_crelu2(__nv_bfloat16 *h, long long n, float c) {
     v.y = c * tanhf(v.y / c); v.y = v.y > 0.f ? v.y * v.y : 0.f;
     *(__nv_bfloat162 *)(h + i) = __floats2bfloat162_rn(v.x, v.y);
 }
-extern "C" __declspec(dllexport) int nano_crelu2(void *h, long long n, float c, void *s) {
+NANO_GPU_API int nano_crelu2(void *h, long long n, float c, void *s) {
     k_crelu2<<<(unsigned)((n / 2 + 255) / 256), 256, 0, (cudaStream_t)s>>>((__nv_bfloat16 *)h, n, c);
     return cudaGetLastError() != cudaSuccess;
 }
@@ -998,7 +1004,7 @@ __global__ void k_moe_scatter(const __nv_bfloat16 *y, const long long *tok, cons
     float *a = acc + (size_t)tok[r] * 768;
     for (int c = threadIdx.x; c < 768; c += blockDim.x) atomicAdd(a + c, wr * __bfloat162float(y[(size_t)r * 768 + c]));
 }
-extern "C" __declspec(dllexport) int nano_moe_scatter(const void *y, const long long *tok, const float *w, float *acc, int R, void *s) {
+NANO_GPU_API int nano_moe_scatter(const void *y, const long long *tok, const float *w, float *acc, int R, void *s) {
     k_moe_scatter<<<R, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16 *)y, tok, w, acc, R);
     return cudaGetLastError() != cudaSuccess;
 }
@@ -1016,21 +1022,21 @@ __global__ void k_fp4_dequant(const uint8_t *p, const __nv_bfloat16 *s, __nv_bfl
 }
 
 #define ST(s) ((cudaStream_t)(s))
-extern "C" __declspec(dllexport) int nano_fp4_dequant(const void *p, const void *s, void *out, long long rows, int C, int bs, void *st) {
+NANO_GPU_API int nano_fp4_dequant(const void *p, const void *s, void *out, long long rows, int C, int bs, void *st) {
     const long long nb = rows * C / 2;
     k_fp4_dequant<<<(unsigned)((nb + 255) / 256), 256, 0, ST(st)>>>((const uint8_t *)p, (const __nv_bfloat16 *)s, (__nv_bfloat16 *)out, nb, C, bs);
     return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_read_norm(const float *S, const float *rw, int ns, const float *nw, float eps, float *out, int C, void *s) {
+NANO_GPU_API int nano_read_norm(const float *S, const float *rw, int ns, const float *nw, float eps, float *out, int C, void *s) {
     k_read_norm<<<1, 1024, C * sizeof(float), ST(s)>>>(S, rw, ns, nw, eps, out, C); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_write(float *S, const float *U, const float *wr, const float *ret, int ns, int C, void *s) {
+NANO_GPU_API int nano_write(float *S, const float *U, const float *wr, const float *ret, int ns, int C, void *s) {
     k_write<<<(C + 255) / 256, 256, 0, ST(s)>>>(S, U, wr, ret, ns, C); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_fill_streams(float *S, const float *x, int ns, int C, void *s) {
+NANO_GPU_API int nano_fill_streams(float *S, const float *x, int ns, int C, void *s) {
     k_fill_streams<<<(C + 255) / 256, 256, 0, ST(s)>>>(S, x, ns, C); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_gemv_multi(const float *x, int C, const void *seg, int nseg, int rows, int act, float c,
+NANO_GPU_API int nano_gemv_multi(const float *x, int C, const void *seg, int nseg, int rows, int act, float c,
                                                      const float *nw, float eps, void *s) {
     static int big = 0;
     if (!big) { cudaFuncSetAttribute(k_gemv_multi, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024); big = 1; }
@@ -1045,8 +1051,8 @@ extern "C" __declspec(dllexport) int nano_gemv_multi(const float *x, int C, cons
 }
 /* k_gemv_e2 for C in {768, 1536, 3072, 4096, 12288}; -1 for another C (the caller keeps k_gemv_multi) */
 static int g_e2rg = -1;
-extern "C" __declspec(dllexport) void nano_e2_rg(int rg) { g_e2rg = rg; }
-extern "C" __declspec(dllexport) int nano_gemv_e2(const float *x, int C, const void *seg, int nseg, int rows, int act, float c,
+NANO_GPU_API void nano_e2_rg(int rg) { g_e2rg = rg; }
+NANO_GPU_API int nano_gemv_e2(const float *x, int C, const void *seg, int nseg, int rows, int act, float c,
                                                   const float *nw, float eps, void *s) {
     static int nsm = 0, wps = 0;
     if (!nsm) {
@@ -1072,7 +1078,7 @@ extern "C" __declspec(dllexport) int nano_gemv_e2(const float *x, int C, const v
 }
 /* one decode step of an MQA layer: k, v, ik [256|256|128] stored at *pos, then o [16][256] from q [16][256].
  * work: score [max_pos] floats, idx [TOPK] ints, cnt 1 int, part [MQ_NB][32 + 4096] floats */
-extern "C" __declspec(dllexport) int nano_mq_decode(const float *q, const float *k, const float *v, const float *ik, const float *iq,
+NANO_GPU_API int nano_mq_decode(const float *q, const float *k, const float *v, const float *ik, const float *iq,
                                                     const float *iw, void *K, void *V, void *I, const long long *pos,
                                                     float *score, int *idx, int *cnt, float *part, float *o, void *s) {
     static int nsm = 0;
@@ -1084,17 +1090,17 @@ extern "C" __declspec(dllexport) int nano_mq_decode(const float *q, const float 
     k_mq_combine<<<16, 256, 0, ST(s)>>>(part, cnt, o);
     return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_gdp_conv(const float *z, float *tails, const float *w, float *out, int ch, void *s) {
+NANO_GPU_API int nano_gdp_conv(const float *z, float *tails, const float *w, float *out, int ch, void *s) {
     k_gdp_conv<<<(ch + 255) / 256, 256, 0, ST(s)>>>(z, tails, w, out, ch); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_gdp_norm(float *q, float *k, int nq, int nk, const float *dlog, const float *braw, const float *A_log,
+NANO_GPU_API int nano_gdp_norm(float *q, float *k, int nq, int nk, const float *dlog, const float *braw, const float *A_log,
                                                    const float *dt_bias, float *g, float *beta, int H, int HN, void *s) {
     k_gdp_norm<<<nq + nk, 128, 0, ST(s)>>>(q, k, nq, dlog, braw, A_log, dt_bias, g, beta, H, HN); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_gdp_out(const float *out, const float *gate, const float *onw, float eps, float *o, int H, int V, void *s) {
+NANO_GPU_API int nano_gdp_out(const float *out, const float *gate, const float *onw, float eps, float *o, int H, int V, void *s) {
     k_gdp_out<<<H, V, 0, ST(s)>>>(out, gate, onw, eps, o, V); return cudaGetLastError() != cudaSuccess;
 }
-extern "C" __declspec(dllexport) int nano_router(const float *logit, const float *bias, const float *nlogit, const float *nbias, const float *lat,
+NANO_GPU_API int nano_router(const float *logit, const float *bias, const float *nlogit, const float *nbias, const float *lat,
                                                  int k, float rscale, float *pack, int64_t *ids64, const float *n2logit,
                                                  const float *n2bias, int kp1, void *s) {
     if (kp1 > 32 || kp1 > 2 * k) return 1;
@@ -1211,7 +1217,7 @@ __global__ void k_head_exact(const float *__restrict__ x, const uint8_t *__restr
     }
 }
 
-extern "C" __declspec(dllexport) int nano_head2(const float *x, const uint8_t *q4, const __nv_bfloat16 *s4, const uint8_t *q8,
+NANO_GPU_API int nano_head2(const float *x, const uint8_t *q4, const __nv_bfloat16 *s4, const uint8_t *q8,
                                                 const __nv_bfloat16 *s8, float *y, int R, int C, float margin, unsigned *state,
                                                 int *cand, int maxc, void *st) {
     k_head_reset<<<1, 1, 0, ST(st)>>>(state);

@@ -108,7 +108,8 @@ class Graphed(NF.Fast):
         import ctypes
         L_ = self.lib
         L_.nano_io_layout.argtypes = [ctypes.c_int, ctypes.c_int]
-        L_.nano_io_init.argtypes = [ctypes.POINTER(ctypes.c_wchar_p), ctypes.c_int, ctypes.c_int]
+        path_type = ctypes.c_wchar_p if os.name == "nt" else ctypes.c_char_p
+        L_.nano_io_init.argtypes = [ctypes.POINTER(path_type), ctypes.c_int, ctypes.c_int]
         L_.nano_io_set.argtypes = [ctypes.c_int] * 4 + [ctypes.c_int64]
         L_.nano_io_fill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L_.nano_io_where.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -127,7 +128,7 @@ class Graphed(NF.Fast):
             fns = [os.path.join(self.dir, f) for f in sorted({v[0] for v in self.w.map.values()})]
         L_.nano_io_layout(self.exp_bytes, self.exp_fmt)
         self.io_fns = fns
-        arr = (ctypes.c_wchar_p * len(fns))(*fns)
+        arr = (path_type * len(fns))(*(fns if os.name == "nt" else map(os.fsencode, fns)))
         self.io_ent = {}
         n = int(ram_gb * 2**30 / (self.exp_bytes + 8192))
         if L_.nano_io_init(arr, len(fns), n):
@@ -224,7 +225,7 @@ class Graphed(NF.Fast):
         self.step([1044])                              # captures the graphs
         self.reset()
         return (f"pronto in {time.time() - t0:.0f} s: {per} expert per strato in VRAM, {got} in RAM "
-                f"({got * 3.35e6 / 2**30:.1f} GB, letti in {t2 - t1:.0f} s), VRAM libera {torch.cuda.mem_get_info()[0] / 2**30:.1f} GB")
+                f"({got * self.exp_bytes / 2**30:.1f} GB, letti in {t2 - t1:.0f} s), VRAM libera {torch.cuda.mem_get_info()[0] / 2**30:.1f} GB")
 
     def snapshot(self):
         """A copy of the sequence state (GDP states, attention caches up to the position, position), to come back to

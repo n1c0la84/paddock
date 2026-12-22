@@ -3,8 +3,8 @@
 This fork can run Nano's MXFP4 and Q2K CPU kernels and the threaded
 `nano_moe` entry point on Linux x86-64 without AVX-VNNI. The standalone
 test uses synthetic weights. It requires no model download, Python or CUDA.
-The Windows file pager, CUDA integration and Python loader still need work
-for full Linux inference.
+See the [Linux CLI instructions](../../README.md#nano-on-linux) for end-to-end
+inference with the Linux pager and CUDA backend.
 
 ## Build and test
 

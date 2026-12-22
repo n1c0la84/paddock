@@ -1,9 +1,28 @@
 # paddock
 
 This fork of [ssilvestri15/paddock](https://github.com/ssilvestri15/paddock)
-adds **Linux x86-64 support for Nano’s CPU experts on AVX2 + FMA**.
-The MXFP4 and Q2K kernels and the threaded `nano_moe` entry point run on
-the Ryzen 5 3600 without AVX-VNNI. The full application still requires Windows.
+runs [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+on Linux x86-64 with AVX2 + FMA and an NVIDIA GPU. The standalone Nano
+CLI works without AVX-VNNI. The Windows GUI and Qwen4 are outside this port.
+
+## Nano on Linux
+
+Use GCC, CUDA-enabled PyTorch, NumPy, regex and nvcc. Set `NVCC` to override
+the compiler path and `CUDA_ARCH` to override the default `sm_89`. Put the
+four official `consolidated-*.safetensors` shards, `params.json` and
+`tekken.json` in one directory. From the repository root, run
+
+```sh
+bash engine/nano/build_linux.sh
+python engine/nano/test_pager.py
+python engine/nano/nano_cli.py --dir /path/to/nano --ram-gib 8 --ctx 4096 --max-tokens 64 "What is 17 times 23? Reply with only the number."
+```
+
+On a Ryzen 5 3600 and RTX 4060 8 GB, two short prompts returned the correct
+answers (`391` and `Parigi`) at 2.08 and 2.34 tokens/s. Time to first token
+was 17.65 and 15.66 seconds respectively. These smoke tests used the original
+checkpoint on SATA storage, six CPU threads, an 8 GiB RAM cache and zero
+GPU-resident routed experts. Both direct and buffered pager tests passed.
 
 ## Ryzen 5 3600 results
 
@@ -19,8 +38,7 @@ runtime also needs CPU time for SSD reads.
 | 12 | 1.008 ms | 26.82 GB/s |
 
 The benchmark uses synthetic weights in RAM. It excludes SSD paging,
-routing, shared experts, attention and GPU work. **End-to-end generation
-speed on Linux is still unmeasured.**
+routing, shared experts, attention and GPU work.
 
 All 3,000 MXFP4 and 3,000 Q2K rows matched independent scalar references
 exactly. AddressSanitizer and UndefinedBehaviorSanitizer checks passed.
@@ -44,12 +62,19 @@ for the full thread sweep, CPU affinity settings and shared library build.
 On Windows, `engine\nano\build_nano.bat avx2` selects the fallback for
 Nano’s CPU experts. The default build retains AVX-VNNI.
 
-### Remaining Linux work
+## Conversion and remaining checks
 
-1. Port the SSD expert pager and measure cache hits and misses.
-2. Connect the CUDA engine and Python loader to the Linux libraries.
-3. Convert the official Nano weights and measure generation speed and
-   answer quality against llama.cpp on the same hardware.
+Calibration completed for all 28 layers on the RTX 4060. To generate or
+reuse `imatrix.pt` in the output directory and convert the experts, run
+
+```sh
+python engine/nano/convert_m.py --dir /path/to/nano --out /path/to/nano_m
+```
+
+Allow about 39 GB for the converted experts. Use `--calibrate-only` to stop
+after calibration. Once conversion finishes, pass `--experts /path/to/nano_m`
+to the CLI. Full conversion, fused CUDA graph validation and a matched
+llama.cpp comparison remain untested on Linux.
 
 ## Upstream Windows application
 

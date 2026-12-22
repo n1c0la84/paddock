@@ -58,17 +58,18 @@ class NanoEngine:
         self._bpe_cache = {}
         # DS4's expert recipe (convert_m.py: up MXFP4 as released, down q2k with imatrix) when converted, decoded with one
         # CUDA graph per token (nano_one.Fused); else the official files through the older engine
-        mexp = os.path.join(os.path.dirname(os.path.abspath(nano_dir)), "nano_m")
+        mexp = os.environ.get("NANO_MEXP") or os.path.join(os.path.dirname(os.path.abspath(nano_dir)), "nano_m")
+        threads = int(os.environ.get("NANO_THREADS", "12" if os.name == "nt" else "6"))
         if os.path.exists(os.path.join(mexp, "experts_m.json")):
             torch.set_num_threads(1)         # torch's CPU ops are tiny here: its thread pool only competes with the experts'
-            self.g = NO.Fused(nano_dir, max_pos=NANO_POS, threads=12, mexp=mexp)
+            self.g = NO.Fused(nano_dir, max_pos=NANO_POS, threads=threads, mexp=mexp)
             # experts in VRAM (--nano-gpu-experts, 32 per layer by default): the exact output head lives in mapped host
             # memory, which leaves room for them next to 32k positions of attention caches
         else:
-            self.g = NG.Graphed(nano_dir, max_pos=NANO_POS)
+            self.g = NG.Graphed(nano_dir, max_pos=NANO_POS, threads=threads)
         msg = self.g.prepare(gpu_experts=gpu_experts, ram_gb=ram_gb)
         if hasattr(self.g.lib, "nano_set_skip"):
-            self.g.lib.nano_set_skip(7)      # the three lowest-ranked experts are not waited for when still on the disk
+            self.g.lib.nano_set_skip(int(os.environ.get("NANO_SKIPR", "7")))      # the three lowest-ranked experts are not waited for when still on the disk
         if verbose:
             print("nano: " + msg, flush=True)
             if edit:

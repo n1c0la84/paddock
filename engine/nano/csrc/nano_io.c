@@ -5,21 +5,33 @@
  * text routes to most. Experts kept in VRAM are skipped (the CUDA graph computes them).
  *
  * nano_layer() does one token's routed experts of one MoE layer: it issues the reads of the missing ones, computes
- * the present ones with nano_moe while the disk works, then waits and computes the rest. No threads.
+ * the present ones with nano_moe while the disk works, then waits and computes the rest.
  */
+#ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
+#define EXPORT __declspec(dllexport)
+#else
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
+#define EXPORT
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 
-#define EXPORT __declspec(dllexport)
 #define NL 128
 #define NE 512
 static int EXP_BYTES = 3342336;                 /* the expert layout: nano_io_layout() changes it before init */
 #define SLOT_BYTES (EXP_BYTES + 2 * 4096)
-#define MAXF 8
+#define MAXF 256
 static int W1S = 1572864, W2Q = 1671168, W2S = 3244032;   /* offsets in an expert's bytes (official layout) */
 static uint8_t g_fmt = 0;                       /* nano_moe format bits for every expert: 2 = w2 in q2k */
 
@@ -36,16 +48,29 @@ int nano_moe(int ne, const uint8_t *fmt, const uint8_t *const *w1q, const uint8_
              float clamp);
 
 typedef struct { uint8_t gpu, file; int64_t off; } ent_t;
-typedef struct { int L, e, state, pre; uint64_t used; uint8_t *buf; int delta; int prev, next; OVERLAPPED ov, ov2, ov3, ov4; } slot_t;
+typedef struct slot {
+    int L, e, state, pre; uint64_t used; uint8_t *buf; int delta; int prev, next;
+#ifdef _WIN32
+    OVERLAPPED ov, ov2, ov3, ov4;
+#else
+    struct slot *queued;
+    int fd;
+    int64_t offset;
+    _Atomic int done;    /* 0 pending, 1 complete, -1 short read or error */
+#endif
+} slot_t;
 #define OVS(s) { &(s)->ov, &(s)->ov2, &(s)->ov3, &(s)->ov4 }   /* 0 empty 1 reading 2 ready */
 
 static ent_t tab[NL][NE];
 static int slot_of[NL][NE];
+#ifdef _WIN32
 static HANDLE files[MAXF];
+static int g_ws;
+#endif
 static slot_t *slots;
 static int nslots;
 static uint64_t clock_;
-static int g_locked, g_ws;     /* g_ws: only a working-set minimum that holds the cache, no locked pages */
+static int g_locked;     /* g_ws: only a working-set minimum that holds the cache, no locked pages */
 EXPORT int nano_io_locked(void) { return g_locked; }
 static int64_t st_read, st_hit, st_inflight, st_pre, st_pre_used;
 static int lru_head = -1, lru_tail = -1;
@@ -88,6 +113,14 @@ static void lru_rebuild(void) {                    /* the list in the order of t
     free(o);
 }
 
+static int64_t tk_issue, tk_stall, n_stall, tk_wait, tk_cpu;
+static int g_async;
+static int g_skip_rank = 64;
+static int64_t st_skip;
+static int g_skip_miss;
+static float *g_rb;
+static const float *g_rb0;
+#ifdef _WIN32
 /* The routed experts on the integrated GPU (nano_igpu.c, NANO_IGPU=1): the slots are then one block it reads. */
 int nano_igpu_init(const void *base, size_t bytes, unsigned w1s, unsigned w2q);
 int nano_igpu_submit(int k, int n, const uint8_t *const *ptr, const float *wt, const float *lat, float clamp);
@@ -141,6 +174,10 @@ EXPORT int nano_io_init(const wchar_t *const *paths, int nf, int n) {
     return 0;
 }
 
+#else
+#include "nano_io_linux.h"
+#endif
+
 EXPORT int nano_io_slots(void) { return nslots; }
 
 EXPORT void nano_io_set(int L, int e, int gpu, int file, int64_t off) {
@@ -153,7 +190,7 @@ EXPORT void nano_io_stats(int64_t *out) { out[0] = st_read; out[1] = st_hit; out
  * gets g_prior on top of its base bias g_rb0 (the experts in VRAM have it in g_rb0 already), so the router prefers
  * the experts it can have without the SSD. The weights of the chosen experts do not change (they come from the
  * sigmoid alone). nano_io_prior(NULL, NULL, 0) turns it off. */
-static float *g_rb; static const float *g_rb0; static float g_prior;
+static float g_prior;
 static void rb_set(int L, int e, int on) { if (g_rb) g_rb[L * NE + e] = g_rb0[L * NE + e] + (on ? g_prior : 0.f); }
 EXPORT void nano_io_prior(float *rb, const float *rb0, float w) {
     g_rb = rb; g_rb0 = rb0; g_prior = w;
@@ -169,6 +206,7 @@ static void drop(slot_t *s) {
 }
 
 static void poll(slot_t *s) {
+#ifdef _WIN32
     if (s->state == 1 && HasOverlappedIoCompleted(&s->ov) && HasOverlappedIoCompleted(&s->ov2) &&
         HasOverlappedIoCompleted(&s->ov3) && HasOverlappedIoCompleted(&s->ov4)) {
         DWORD got; int ok = 1;
@@ -177,6 +215,13 @@ static void poll(slot_t *s) {
         if (ok) s->state = 2;
         else drop(s);
     }
+#else
+    if (s->state == 1) {
+        int done = atomic_load_explicit(&s->done, memory_order_acquire);
+        if (done > 0) s->state = 2;
+        else if (done < 0) drop(s);
+    }
+#endif
 }
 
 /* the least recently used slot that is not being read and that neither layer L nor L2 uses */
@@ -203,7 +248,11 @@ static slot_t *victim3(int L, int L2, int L3) {
     return NULL;
 }
 
-static int64_t tk_issue;
+EXPORT void nano_set_skip(int rank) { g_skip_rank = rank; }
+EXPORT void nano_set_skip_miss(int on) { g_skip_miss = on; }
+EXPORT int64_t nano_skip_count(void) { int64_t r = st_skip; st_skip = 0; return r; }
+
+#ifdef _WIN32
 /* Reads issued from a thread of their own: ReadFile of an unbuffered 2.7 MB request takes ~0.7 ms of kernel time to
  * probe and lock the buffer's pages, which the compute thread then no longer pays. The slot's OVERLAPPED is marked
  * pending before it is queued, so poll() and wait_slot() behave as if the read were already in flight. */
@@ -270,13 +319,6 @@ static DWORD WINAPI io_main(LPVOID arg) {
     return 0;
 }
 
-static int g_async;
-static int g_skip_rank = 64;
-static int64_t st_skip;
-static int g_skip_miss;          /* 1: an expert of rank >= g_skip_rank that is not in the cache is not even read */
-EXPORT void nano_set_skip(int rank) { g_skip_rank = rank; }
-EXPORT void nano_set_skip_miss(int on) { g_skip_miss = on; }
-EXPORT int64_t nano_skip_count(void) { int64_t r = st_skip; st_skip = 0; return r; }          /* set around the read-ahead: those reads go through the I/O thread, demand reads do not */
 static slot_t *issue(int L, int e, slot_t *s) {
     if (!s) return NULL;
     LARGE_INTEGER qa, qb; QueryPerformanceCounter(&qa);
@@ -324,7 +366,7 @@ static slot_t *issue(int L, int e, slot_t *s) {
     return s;
 }
 
-static int64_t tk_stall, n_stall;
+
 EXPORT double nano_issue_time(void) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); double r = (double)tk_issue / f.QuadPart; tk_issue = 0; return r; }
 static int wait_slot(slot_t *s) {
     if (s->state == 1) {
@@ -342,8 +384,49 @@ static int wait_slot(slot_t *s) {
     return 0;
 }
 
+#else
+static slot_t *issue(int L, int e, slot_t *s) {
+    if (!s || s->state == 1) return NULL;
+    const ent_t *t = &tab[L][e];
+    if (t->file >= nfiles || t->off < 0 || t->off > INT64_MAX - EXP_BYTES) return NULL;
+    int64_t start = ticks();
+    drop(s);
+    s->L = L; s->e = e; s->delta = (int)(t->off & 4095);
+    s->fd = files[t->file]; s->offset = t->off - s->delta;
+    s->state = 1;
+    use(s);
+    slot_of[L][e] = (int)(s - slots);
+    rb_set(L, e, 1);
+    st_read++;
+    enqueue(s, g_async);
+    tk_issue += ticks() - start;
+    return s;
+}
+
+EXPORT double nano_issue_time(void) {
+    double seconds = tk_issue * 1e-9;
+    tk_issue = 0;
+    return seconds;
+}
+
+static int wait_slot(slot_t *s) {
+    poll(s);
+    if (s->state == 1) {
+        int64_t start = ticks();
+        pthread_mutex_lock(&lock);
+        while (!atomic_load(&s->done)) pthread_cond_wait(&completed, &lock);
+        pthread_mutex_unlock(&lock);
+        poll(s);
+        n_stall++;
+        tk_stall += ticks() - start;
+    }
+    return s->state == 2 ? 0 : -1;
+}
+#endif
+
 /* Fills the cache with these experts (the most used first), keeping depth reads in flight. Returns how many. */
 EXPORT int nano_io_fill(const int *Ls, const int *es, int n, int depth) {
+    if (depth < 1) return -1;
     int k = 0;
     for (int i = 0; i < n && i < nslots; i++) {
         slot_t *s = &slots[i];
@@ -403,7 +486,7 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         for (int q = 0; q < topk && q < 16; q++) rk += wts[q] > wts[j] || (wts[q] == wts[j] && q < j);
         int i = slot_of[L][e];
         slot_t *s = i >= 0 ? &slots[i] : NULL;
-        if (s) { poll(s); if (s->state == 2) st_hit++; else st_inflight++; if (s->pre) { st_pre_used++; s->pre = 0; } }
+        if (s) { poll(s); if (!s->state) return -2; if (s->state == 2) st_hit++; else st_inflight++; if (s->pre) { st_pre_used++; s->pre = 0; } }
         else if (g_skip_miss && rk >= g_skip_rank) { st_skip++; continue; }
         else s = issue(L, e, victim(L));
         if (!s) return -3;
@@ -441,6 +524,7 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         }
     }
     g_async = 0;
+#ifdef _WIN32
     if (g_igpu) {                          /* the iGPU: the experts in RAM go now, those from the disk when they arrive */
         if (n0 && nano_igpu_submit(0, n0, pr[0][0], wt[0], lat, clamp)) return -1;
         for (int i = 0; i < n1; i++) {
@@ -450,6 +534,7 @@ EXPORT int nano_layer(int L, const float *pack, int topk, float *out, float clam
         if (n1 && nano_igpu_submit(1, n1, pr[1][0], wt[1], n0 ? NULL : lat, clamp)) return -1;
         return nano_igpu_finish(out) ? -1 : 0;
     }
+#endif
     if (n0) { if (nano_moe(n0, fm, pr[0][0], pr[0][1], pr[0][2], pr[0][3], off, tok, wt[0], 1, lat, out, clamp)) return -1; }
     else memset(out, 0, 768 * sizeof(float));
     /* The experts still on their way: each group that has arrived is computed while the rest are read (it used to
@@ -504,7 +589,7 @@ EXPORT int nano_layer_multi(int L, int T, int topk, const int *ids, const float 
     for (int x = 0; x < ne; x++) {
         int e = order[x], i = slot_of[L][e];
         slot_t *s = i >= 0 ? &slots[i] : NULL;
-        if (s) poll(s);
+        if (s) { poll(s); if (!s->state) return -2; }
         else s = issue(L, e, victim(L));
         if (!s) return -3;
         use(s);
@@ -532,6 +617,7 @@ EXPORT int nano_layer_multi(int L, int T, int topk, const int *ids, const float 
     return 0;
 }
 
+#ifdef _WIN32
 /* Releases the cache and the files (the engine is being unloaded). */
 EXPORT void nano_io_free(void) {
     for (int i = 0; i < nslots; i++) {
@@ -548,27 +634,29 @@ EXPORT void nano_io_free(void) {
     memset(slot_of, 0xff, sizeof slot_of);
 }
 
+static int64_t ticks(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static int64_t frequency(void) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }
+#endif
+
 /* One token of the single-graph decode: the graph posts layer n's routing in packs + n * pstride and raises
  * flags[0] to tick + n + 1; this answers in outs + n * ostride and raises flags[1] to the same value. */
-#include <intrin.h>
 #include <immintrin.h>
-static int64_t tk_wait, tk_cpu;
 static int g_prefetch = 1;
 EXPORT void nano_set_prefetch(int on) { g_prefetch = on; }
 EXPORT void nano_token_stats(double *out) {
-    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    out[0] = (double)tk_wait / f.QuadPart; out[1] = (double)tk_cpu / f.QuadPart; tk_wait = tk_cpu = 0;
-    out[2] = (double)tk_stall / f.QuadPart; out[3] = (double)n_stall; tk_stall = n_stall = 0;
+    const int64_t f = frequency();
+    out[0] = (double)tk_wait / f; out[1] = (double)tk_cpu / f; tk_wait = tk_cpu = 0;
+    out[2] = (double)tk_stall / f; out[3] = (double)n_stall; tk_stall = n_stall = 0;
 }
 void nano_cache_warm(int n, const uint8_t *const *p, const size_t *len, volatile unsigned *flag, unsigned want);
 EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned tick, const float *packs, int pstride,
                       float *outs, int ostride, int topk, float clamp) {
-    LARGE_INTEGER f, t0, t;
-    QueryPerformanceFrequency(&f);
+    const int64_t f = frequency();
+    int64_t t0, t;
     int ret = 0;
     for (int n = 0; n < nl; n++) {
         const unsigned want = tick + (unsigned)n + 1;
-        QueryPerformanceCounter(&t0);
+        t0 = ticks();
         static int nwarm = -1;
         if (nwarm < 0) { const char *v = getenv("NANO_WARM"); nwarm = v ? atoi(v) : 0; }
         if (n > 0 && nwarm > 0 && pstride >= 3 * topk + 768 && (int)(flags[0] - want) < 0) {
@@ -588,13 +676,13 @@ EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned 
         }
         while ((int)(flags[0] - want) < 0) {
             _mm_pause();
-            QueryPerformanceCounter(&t);
-            if (t.QuadPart - t0.QuadPart > 10 * f.QuadPart) return -100 - n;     /* the GPU never posted */
+            t = ticks();
+            if (t - t0 > 10 * f) return -100 - n;     /* the GPU never posted */
         }
-        _ReadWriteBarrier();
-        QueryPerformanceCounter(&t);
-        tk_wait += t.QuadPart - t0.QuadPart;
-        g_next = (n + 1 < nl && g_prefetch) ? Ls[n + 1] : -1;
+        _mm_lfence();
+        t = ticks();
+        tk_wait += t - t0;
+        g_next = (n + 1 < nl && g_prefetch && pstride >= 3 * topk + 768) ? Ls[n + 1] : -1;
         g_next2 = (n + 2 < nl && g_prefetch == 2 && pstride >= 4 * topk + 768) ? Ls[n + 2] :
                   (g_prefetch == 3 && g_next >= 0 && pstride >= 4 * topk + 768) ? g_next : -1;   /* 3: pred2 = next layer's 11th..20th */
         static int skipcpu = -1;
@@ -602,8 +690,8 @@ EXPORT int nano_token(int nl, const int *Ls, volatile unsigned *flags, unsigned 
         if (skipcpu) memset(outs + (size_t)n * ostride, 0, 768 * sizeof(float));
         else if (!ret) ret = nano_layer(Ls[n], packs + (size_t)n * pstride, topk, outs + (size_t)n * ostride, clamp);
         g_next = g_next2 = -1;
-        QueryPerformanceCounter(&t0);
-        tk_cpu += t0.QuadPart - t.QuadPart;
+        t0 = ticks();
+        tk_cpu += t0 - t;
         _mm_sfence();
         flags[1] = want;                    /* answered even after an error, or the graph would wait forever */
     }

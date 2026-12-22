@@ -1,7 +1,7 @@
 """y = x @ W.T for one row x, W in FP8 e4m3 with one float32 scale per 32 consecutive values of a row (the trunk's
 format in nano_gen/nano_fast), without materializing W in bf16: bin/nano/nano_gpu.dll, on the current stream."""
 import ctypes, os, torch
-_L = ctypes.CDLL(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nano", "nano_gpu.dll")))
+_L = ctypes.CDLL(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nano", "nano_gpu.dll" if os.name == "nt" else "nano_gpu.so")))
 _L.nano_fp8_gemv.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
 
 

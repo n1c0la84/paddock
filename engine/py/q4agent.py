@@ -21,7 +21,12 @@ automatically near the end of the context, and in the background while the engin
 Tools that change something or read private data wait for the user's approval unless auto-approve is on.
 """
 import codecs, fnmatch, html, json, os, re, subprocess, sys, tempfile, threading, time, urllib.request, uuid
-import q4jobs, q4mcp, q4par, q4sched, q4skills, q4wintools
+import q4jobs, q4mcp, q4par, q4sched, q4skills
+if os.name == "nt":
+    import q4wintools
+else:
+    from types import SimpleNamespace
+    q4wintools = SimpleNamespace(TOOLS=[], NEEDS_APPROVAL=set(), FUNCS={})
 
 _TL = threading.local()       # per thread: the id of the tool call running in it
 
