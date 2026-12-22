@@ -1,6 +1,60 @@
 # paddock
 
-**Fork update** — [Nano CPU experts on AVX2 + FMA](engine/nano/CPU_KERNELS.md) includes a standalone Linux test, benchmark and Windows build option. The full application still depends on Windows. The laptop results below are from upstream.
+This fork of [ssilvestri15/paddock](https://github.com/ssilvestri15/paddock)
+adds **Linux x86-64 support for Nano’s CPU experts on AVX2 + FMA**.
+The MXFP4 and Q2K kernels and the threaded `nano_moe` entry point run on
+the Ryzen 5 3600 without AVX-VNNI. The full application still requires Windows.
+
+## Ryzen 5 3600 results
+
+Six threads gave the fastest result in the CPU benchmark. Five threads
+finished within 2%, making that configuration worth testing once the
+runtime also needs CPU time for SSD reads.
+
+| Threads | Median time per layer (10 experts) | Effective weight bandwidth |
+|---:|---:|---:|
+| 1 | 2.314 ms | 11.68 GB/s |
+| 5 | 0.986 ms | 27.43 GB/s |
+| **6** | **0.969 ms** | **27.91 GB/s** |
+| 12 | 1.008 ms | 26.82 GB/s |
+
+The benchmark uses synthetic weights in RAM. It excludes SSD paging,
+routing, shared experts, attention and GPU work. **End-to-end generation
+speed on Linux is still unmeasured.**
+
+All 3,000 MXFP4 and 3,000 Q2K rows matched independent scalar references
+exactly. AddressSanitizer and UndefinedBehaviorSanitizer checks passed.
+Disassembly confirmed that the AVX2 build contains no VNNI dot products.
+
+## Run the Linux CPU benchmark
+
+From the repository root on an AVX2 + FMA machine with GCC, run
+
+```sh
+cd engine/nano
+mkdir -p ../bin/nano
+gcc -std=c11 -O3 -mavx2 -mfma -mno-avxvnni -Wall -Wextra -pthread \
+    test_kernels.c ../src/threads.c -lm -o ../bin/nano/test_kernels
+../bin/nano/test_kernels 6
+```
+
+Omit `6` to run only the correctness checks. Both modes work without model
+files, Python or CUDA. See the [CPU kernel guide](engine/nano/CPU_KERNELS.md)
+for the full thread sweep, CPU affinity settings and shared library build.
+On Windows, `engine\nano\build_nano.bat avx2` selects the fallback for
+Nano’s CPU experts. The default build retains AVX-VNNI.
+
+### Remaining Linux work
+
+1. Port the SSD expert pager and measure cache hits and misses.
+2. Connect the CUDA engine and Python loader to the Linux libraries.
+3. Convert the official Nano weights and measure generation speed and
+   answer quality against llama.cpp on the same hardware.
+
+## Upstream Windows application
+
+The original author describes the application below. All laptop throughput
+figures refer to the upstream Windows setup.
 
 I have a gaming laptop: an RTX 4060 with 8 GB of video memory, a Core Ultra 9
 185H, 32 GB of RAM. Nothing special. I wanted to run a real model on it, not a
@@ -99,7 +153,7 @@ the full notes (in Italian, with every measurement and every dead end) are in
   VRAM, stepped together in one GPU graph: on the RTX 4060 Laptop, 52 tok/s in
   all for two instead of 37 for one (`--parallel`, off with `--mtp`).
 
-## Running it
+## Running the full application on Windows
 
 You need Windows 11, an NVIDIA GPU of the RTX 40 generation with 8 GB or more,
 an Intel CPU with AVX-VNNI (12th gen or newer), 32 GB of RAM, a fast NVMe SSD
@@ -162,7 +216,7 @@ The scripts that measure their effect (`probe_*.py`, `eval_ablate.py`) are in
 `engine/nano`, described in
 [engine/nano/ORGANIZZAZIONE.md](engine/nano/ORGANIZZAZIONE.md).
 
-## Honest limits
+## Limits of the upstream application
 
 It's built for two models and tuned for one laptop. Another GPU generation
 needs a change in `build.bat`; another model needs a lot more than that. It
