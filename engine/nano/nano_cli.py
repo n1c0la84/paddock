@@ -28,6 +28,8 @@ def main():
     parser.add_argument("--ctx", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--effort", default="low")
+    parser.add_argument("--profile", action="store_true", help="show fused decode timings per step")
+    parser.add_argument("--no-skip", action="store_true", help="compute all routed experts, including cache misses")
     parser.add_argument("prompt", nargs="+", help="one or more independent prompts")
     args = parser.parse_args()
     if args.threads < 1 or args.ram_gib <= 0 or not 0 <= args.gpu_experts <= 512 or args.max_tokens < 1:
@@ -37,6 +39,10 @@ def main():
     converted = (experts / "experts_m.json").is_file()
     if args.experts and not converted:
         parser.error("missing experts_m.json")
+    if args.profile and not converted:
+        parser.error("--profile requires converted experts")
+    if args.no_skip:
+        os.environ["NANO_SKIPR"] = os.environ["NANO_PSKIPR"] = "64"
     tok = nano_ref.Tekken(model / "tekken.json")
     prompts = [gen.chat_ids(tok, p, args.effort) for p in args.prompt]
     if any(len(ids) + args.max_tokens > args.ctx for ids in prompts):
@@ -49,15 +55,21 @@ def main():
     try:
         print(engine.prepare(gpu_experts=args.gpu_experts, ram_gb=args.ram_gib), flush=True)
         engine.lib.nano_skip_count.restype = ctypes.c_int64
+        if args.profile:
+            engine.lib.nano_token_stats.argtypes = [ctypes.POINTER(ctypes.c_double)]
+            engine.lib.nano_token_stats.restype = None
+            timing = (ctypes.c_double * 4)()
         for ids in prompts:
             engine.reset()
             start = time.perf_counter()
             logits = engine.feed(ids)
             token = gen.argmax(logits)
-            first = time.perf_counter()
             counts = engine.io_stats()
             engine.lib.nano_skip_count()
+            if args.profile:
+                engine.lib.nano_token_stats(timing)  # discard prefill and earlier counters
             out = []
+            first = time.perf_counter()
             while token != tok.eos and len(out) < args.max_tokens:
                 out.append(token)
                 if len(out) == args.max_tokens:
@@ -71,6 +83,14 @@ def main():
                   f"decode_tok_s={steps/(end-first):.2f} finish={'eos' if token == tok.eos else 'limit'} "
                   f"reads={reads} hits={hits} pending={pending} prefetched={ahead} used={used} "
                   f"skipped={engine.lib.nano_skip_count()}", flush=True)
+            if args.profile and steps:
+                engine.lib.nano_token_stats(timing)
+                wait, expert, stall, stalls = timing
+                ms = 1000 / steps
+                print(f"ms/step total={(end-first)*ms:.2f} wait_for_gpu={wait*ms:.2f} "
+                      f"expert_io_wait={stall*ms:.2f} expert_other={(expert-stall)*ms:.2f} "
+                      f"outside_layers={(end-first-wait-expert)*ms:.2f} "
+                      f"stalls/step={stalls/steps:.2f}", flush=True)
     finally:
         engine.lib.nano_io_free()
 

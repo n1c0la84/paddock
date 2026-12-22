@@ -24,7 +24,7 @@ was 17.65 and 15.66 seconds respectively. These smoke tests used the original
 checkpoint on SATA storage, six CPU threads, an 8 GiB RAM cache and zero
 GPU-resident routed experts. Both direct and buffered pager tests passed.
 
-## Ryzen 5 3600 results
+## Ryzen 5 3600 CPU microbenchmark
 
 Six threads gave the fastest result in the CPU benchmark. Five threads
 finished within 2%, making that configuration worth testing once the
@@ -62,9 +62,9 @@ for the full thread sweep, CPU affinity settings and shared library build.
 On Windows, `engine\nano\build_nano.bat avx2` selects the fallback for
 Nano’s CPU experts. The default build retains AVX-VNNI.
 
-## Conversion and remaining checks
+## Convert the experts and profile generation
 
-Calibration completed for all 28 layers on the RTX 4060. To generate or
+Calibration and conversion completed for all 28 MoE layers on the RTX 4060. To generate or
 reuse `imatrix.pt` in the output directory and convert the experts, run
 
 ```sh
@@ -72,9 +72,56 @@ python engine/nano/convert_m.py --dir /path/to/nano --out /path/to/nano_m
 ```
 
 Allow about 39 GB for the converted experts. Use `--calibrate-only` to stop
-after calibration. Once conversion finishes, pass `--experts /path/to/nano_m`
-to the CLI. Full conversion, fused CUDA graph validation and a matched
-llama.cpp comparison remain untested on Linux.
+after calibration. Keep the official checkpoint for the rest of the model.
+Passing `--experts` selects the fused CUDA graph explicitly. Without this
+argument the CLI detects a sibling `nano_m` directory automatically.
+
+To profile the same three prompts in one process, run
+
+```sh
+NANO_PRIOR=0 python engine/nano/nano_cli.py --dir /path/to/nano --experts /path/to/nano_m \
+  --ram-gib 16 --gpu-experts 24 --threads 6 --ctx 4096 --max-tokens 96 --profile --no-skip \
+  "What is 17 times 23? Reply with only the number." \
+  "Qual è la capitale della Francia? Rispondi con una sola parola." \
+  "Write a Python function that returns the first repeated element of a list, or None if there is none."
+```
+
+`NANO_PRIOR=0` removes the router's preference for cached experts.
+`--no-skip` keeps low-ranked experts on cache misses. The default fused
+configuration can change routing and omit some experts to reduce disk reads.
+
+### Short decode comparison
+
+Ryzen 5 3600, 32 GiB RAM, RTX 4060 8 GB, converted experts and GGUF on NVMe.
+Each row used one run of the prompts above in order, greedy decoding, low
+reasoning effort and a 4,096-token context. Rates exclude loading and prompt
+processing. The aggregate divides total decode steps by total decode time.
+
+| Engine and cache | Arithmetic | Italian | Python | Aggregate tokens/s |
+|---|---:|---:|---:|---:|
+| Paddock 16 GiB | 11.68 | 16.20 | 14.30 | 14.09 |
+| Paddock 20 GiB | 15.02 | 17.87 | 17.63 | 17.16 |
+| llama.cpp b13494 | 6.82 | 6.94 | 6.96 | 6.94 |
+
+The llama.cpp server used the 26.8 GB DMix IQ2_XXS GGUF, the same prompt
+token IDs, `--cpu-moe --no-repack -ngl 99 -t 6 -fa on -np 1` and no prompt
+reuse. The weight formats and expert placement differ. Both engines answered
+`391` and `Parigi` correctly and reached the 96-token cap during reasoning
+on the Python prompt. These trials cannot establish coding quality or
+isolate the effect of the engine alone.
+
+With 16 GiB of expert cache, the fused graph averaged 71.0 ms per decode
+step across 149 steps. The CPU spent 35.9 ms blocked on expert reads,
+26.7 ms on other expert work and 4.3 ms waiting for GPU routing. Another
+4.1 ms elapsed outside the layer loop. The I/O counter measures exposed
+stalls only. Reads that overlap computation do not add to that counter.
+
+Changing only `--ram-gib` to 20 reduced the average wait for reads to
+23.5 ms per step (40% of 58.3 ms across 146 steps). Other expert work
+averaged 26.2 ms. Both cache sizes reported zero skipped experts and
+about 85 seconds of engine preparation. Generated lengths varied slightly.
+The Python prompt used 95 decode steps in both runs and showed the same
+trend, with I/O wait falling from 34.5 to 21.7 ms per step.
 
 ## Upstream Windows application
 

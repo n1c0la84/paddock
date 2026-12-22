@@ -15,6 +15,8 @@ LIB.nano_io_admit.argtypes = [I, I, P]
 LIB.nano_layer.argtypes = [I, P, I, P, F]
 LIB.nano_layer_multi.argtypes = [I, I, I, P, P, P, P, F]
 LIB.nano_token.argtypes = [I, P, P, C.c_uint, P, I, P, I, I, F]
+LIB.nano_token_stats.argtypes = [C.POINTER(C.c_double)]
+LIB.nano_token_stats.restype = None
 SIZE = 2703360
 
 
@@ -71,6 +73,15 @@ class Pager(unittest.TestCase):
         flags = (C.c_uint * 2)(2, 0)
         self.assertEqual(LIB.nano_token(2, (I * 2)(0, 1), flags, 0, pack, 771, outputs, 768, 1, 16), 0)
         self.assertEqual(flags[1], 2)
+        timing = (C.c_double * 4)()
+        LIB.nano_token_stats(timing)
+        wait, expert, stall, stalls = timing
+        self.assertGreaterEqual(wait, 0)
+        self.assertGreater(expert, 0)
+        self.assertTrue(0 <= stall <= expert)
+        self.assertTrue(0 <= stalls <= 2)
+        LIB.nano_token_stats(timing)
+        self.assertEqual(list(timing), [0.0] * 4)
         self.assertGreater(outputs[0], 0)
         self.assertEqual(outputs[:768], outputs[768:])
         reads, hits, pending, ahead, used = stats()
